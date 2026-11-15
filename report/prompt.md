@@ -438,3 +438,393 @@ static int  copy_mm(uint32_t clone_flags, struct proc_struct *proc);
 - 执行行为：保持上述结构、符号、签名与调用约定不变，只补全本模块要求的 PCB 初始化、线程创建、首次运行准备与占位逻辑；不引入与“内核线程创建/登记/首次运行”无关的功能。
 
 ---
+
+**功能模块三**
+
+[PROMPT]
+**任务**：修改 `kern/schedule/sched.c`、`kern/process/proc.c` 和 `kern/process/switch.S`，实现进程调度与上下文切换功能模块。具体包括：在调度器中实现 `schedule()`，在进程模块中实现 `proc_run()` 与 `cpu_idle()`，在汇编文件中实现 `switch_to()`。同时修正 `proc_init()` 中创建 `initproc` 时传入的启动参数，使调度后的 `init_main` 能输出课程评分要求的字符串。
+
+**操作要求**：你必须在项目中修改实际文件，而不是仅展示代码。保留所有现有代码，只补全文件中的 `LAB4 function3 YOUR CODE` 标记位置，并仅对 `proc_init()` 的 `kernel_thread(init_main, ...)` 参数作必要修正。不得删除或重写已有的 `page_insert()`、`page_remove()`、`alloc_proc()`、`kernel_thread()`、`do_fork()`、`copy_thread()`、`wakeup_proc()` 等实现。不得修改 `do_exit()` 当前行为，不得把本模块扩展为用户进程、系统调用、按需分页或进程退出回收机制。
+
+**输出要求**：直接进行文件操作。使用下面 `[RELY]`、`[GUARANTEE]`、`[SPECIFICATION]` 部分提供的信息，以工程真实代码和实际结构布局为准，不要臆造函数名、字段名、寄存器偏移或 Sv39 设置方式。完成后应保证工程可以通过 Makefile 编译链接，并能通过 `make grade` 中的调度测试。
+
+[RELY]
+
+// 宏定义
+```c
+#define SATP_MODE_SV39      8
+#define RISCV_PGSHIFT       12
+#define RISCV_PGSIZE        (1 << RISCV_PGSHIFT)
+
+#define SSTATUS_SIE         0x00000002
+
+#define REGBYTES            (1 << LOG_REGBYTES) // RV64 下为 8
+#define STORE                sd
+#define LOAD                 ld
+```
+
+Sv39 的 `satp` 应设置为：
+
+```text
+MODE = SATP_MODE_SV39
+PPN  = pgdir >> RISCV_PGSHIFT
+```
+
+即使用真实 Sv39 `satp` 编码；不得使用遗留的 `lsatp()`，也不要使用只能表示 Sv32 的写法。
+
+中断保护宏：
+
+```c
+#define local_intr_save(x)  \
+    do { x = __intr_save(); } while (0)
+
+#define local_intr_restore(x) __intr_restore(x);
+```
+
+// 数据结构
+```c
+enum proc_state {
+    PROC_UNINIT = 0,
+    PROC_SLEEPING,
+    PROC_RUNNABLE,
+    PROC_ZOMBIE,
+};
+
+struct context {
+    uintptr_t ra;
+    uintptr_t sp;
+    uintptr_t s0;
+    uintptr_t s1;
+    uintptr_t s2;
+    uintptr_t s3;
+    uintptr_t s4;
+    uintptr_t s5;
+    uintptr_t s6;
+    uintptr_t s7;
+    uintptr_t s8;
+    uintptr_t s9;
+    uintptr_t s10;
+    uintptr_t s11;
+};
+
+struct proc_struct {
+    enum proc_state state;
+    int pid;
+    int runs;
+    uintptr_t kstack;
+    volatile bool need_resched;
+    struct proc_struct *parent;
+    struct mm_struct *mm;
+    struct context context;
+    struct trapframe *tf;
+    uintptr_t pgdir;
+    uint32_t flags;
+    char name[PROC_NAME_LEN + 1];
+    list_entry_t list_link;
+    list_entry_t hash_link;
+};
+
+struct list_entry {
+    struct list_entry *prev, *next;
+};
+typedef struct list_entry list_entry_t;
+```
+
+进程控制块和上下文定义位于 `kern/process/proc.h`；trapframe 定义位于 `kern/trap/trap.h`。
+
+进程链表：
+
+```c
+list_entry_t proc_list;
+```
+
+通过以下方式取得链表节点对应的进程：
+
+```c
+struct proc_struct *proc = le2proc(le, list_link);
+```
+
+其中：
+
+```c
+#define le2proc(le, member) \
+    to_struct((le), struct proc_struct, member)
+```
+
+// 相关全局变量
+```c
+extern struct proc_struct *idleproc;
+extern struct proc_struct *initproc;
+extern struct proc_struct *current;
+extern list_entry_t proc_list;
+extern uintptr_t boot_pgdir_pa;
+```
+
+当前工程中 `idleproc->pid == 0`、`current` 初始指向 `idleproc`，`initproc` 通过 `kernel_thread(init_main, ...)` 创建。
+
+// 可用函数
+```c
+void schedule(void);
+void proc_run(struct proc_struct *proc);
+void switch_to(struct context *from, struct context *to);
+void cpu_idle(void) __attribute__((noreturn));
+void wakeup_proc(struct proc_struct *proc);
+
+list_entry_t *list_next(list_entry_t *listelm);
+list_entry_t *list_prev(list_entry_t *listelm);
+bool list_empty(list_entry_t *list);
+void list_del(list_entry_t *listelm);
+
+uintptr_t read_csr(unsigned int reg);
+void write_csr(unsigned int reg, uintptr_t val);
+void flush_tlb(void);
+```
+
+`wakeup_proc()` 已经实现，不需要修改。
+
+首次运行链路已经由功能模块二构造完成：
+
+```text
+switch_to
+→ context.ra = forkret
+→ forkret
+→ forkrets(current->tf)
+→ __trapret / RESTORE_ALL / sret
+→ kernel_thread_entry
+→ fn(arg)
+```
+
+因此 `switch_to()` 必须正确恢复 `context.ra`；`proc_run()` 必须在执行上下文切换前更新 `current`，因为 `forkret()` 会通过 `current->tf` 取得新线程的 trapframe。
+
+`kernel_thread_entry` 位于 `kern/process/entry.S`，`forkrets` 位于 `kern/trap/trapentry.S`。
+
+课程评分脚本要求 `init_main` 最终输出：
+
+```text
+this initproc, pid = 1, name = "init"
+To U: "Hello world!!".
+To U: "en.., Bye, Bye. :)"
+```
+
+当前 `proc_init()` 向 `kernel_thread()` 传入的是 `NULL`，应改为传入字符串 `"Hello world!!"`。
+
+[GUARANTEE]
+
+必须实现或修改的主要接口：
+```c
+void cpu_idle(void);
+void schedule(void);
+void proc_run(struct proc_struct *proc);
+void switch_to(struct context *from, struct context *to);
+void proc_init(void);
+```
+
+其中：
+
+- `cpu_idle()`、`proc_run()` 在 `kern/process/proc.c` 中实现；
+- `schedule()` 在 `kern/schedule/sched.c` 中实现；
+- `switch_to()` 在 `kern/process/switch.S` 中用 RISC-V 64 位汇编实现；
+- `proc_init()` 只允许修正 `kernel_thread(init_main, ...)` 的第二个参数，不得改变已有的 idleproc/initproc 创建流程。
+
+你可以根据需要添加：
+
+- 仅在本模块内部使用的 `static` 辅助函数；
+- 模块内部的宏定义；
+- 模块内部的静态变量。
+
+不得修改：
+
+- `struct context`、`struct proc_struct`、`struct trapframe` 的字段或布局；
+- `wakeup_proc()` 的现有语义；
+- `forkret`、`forkrets`、`kernel_thread_entry` 的调用约定；
+- `do_fork()`、`copy_thread()`、`kernel_thread()` 已完成的资源分配和首次运行现场构造逻辑；
+- 页表映射和 trap 入口恢复逻辑。
+
+[SPECIFICATION]
+
+## schedule
+
+**Pre-Condition**：
+
+- `proc_list` 已完成初始化，并包含 idleproc、initproc 以及可能存在的其他可运行线程。
+- `current` 非空，并且指向当前占用 CPU 的进程控制块。
+- `current->list_link` 已正确挂入 `proc_list`。
+- `idleproc` 非空，且状态为 `PROC_RUNNABLE`。
+- 调度选择、`current` 更新和上下文切换应受到中断保护。
+
+**Post-Condition**：
+
+- `current->need_resched` 被清除，表示本次调度需求已经被处理。
+- 调度器从 `proc_list` 中选择一个合法的下一个可运行线程。
+- 如果选中线程与当前线程不同，则调用 `proc_run(next)` 完成切换。
+- 完成调度后，系统中任意时刻都只有一个有效的 `current`，并且该 PCB、页表和实际执行上下文保持一致。
+
+**Case 1**：
+
+- 当 `current == idleproc` 时，调度搜索从 `proc_list` 链表头之后开始。跳过链表头和非 `PROC_RUNNABLE` 节点，选择第一个处于 `PROC_RUNNABLE` 的线程；找到后调用 `proc_run()`，使该线程接管 CPU。
+
+**Case 2**：
+
+- 当 `current != idleproc` 时，调度搜索从 `current->list_link` 的下一个链表节点开始绕 `proc_list` 查找，实现简单的 Round-Robin 轮转。跳过链表头和非 `PROC_RUNNABLE` 节点，找到第一个可运行线程后调用 `proc_run()`。
+
+**Case 3**：
+
+- 如果遍历完整个进程链表都没有找到其他可运行线程，则回退到 `idleproc`，不得让 `next` 保持为空，也不得切换到睡眠、未初始化或僵尸线程。
+- 如果最终选中的仍然是 `current`，可以避免无意义的上下文切换，但必须保证 `need_resched` 已被清除，并且 `current` 保持有效。
+
+**Requirements**：
+
+- 调度策略为简单的 Round-Robin/FIFO，不引入优先级、时间片队列或新的调度数据结构。
+- 不得从空白节点或链表头直接转换为 `proc_struct`。
+- 必须在选择下一个进程及更新 `current` 的范围内关闭中断，避免进程链表视图与当前运行现场不一致。
+- `schedule()` 只负责选择线程和触发 `proc_run()`，不得在调度器中直接保存或恢复 `ra/sp/s0~s11`。
+
+## proc_run
+
+**Pre-Condition**：
+
+- `proc` 非空。
+- `proc->state == PROC_RUNNABLE`。
+- `proc->pgdir` 是该线程页表根节点的物理地址。
+- `proc` 已完成 trapframe、内核栈和 `context` 初始化。
+- 调用者已经保证目标线程适合被运行。
+
+**Post-Condition**：
+
+- `current` 指向目标线程 `proc`。
+- 目标线程的 `runs` 计数增加。
+- CPU 的 `satp` 已切换为使用 `proc->pgdir` 的 Sv39 页表。
+- 页表切换后执行 TLB 刷新。
+- 通过 `switch_to(&prev->context, &proc->context)` 保存旧线程现场并恢复目标线程现场。
+- 当旧线程以后再次被调度回来时，能够从对应的 `switch_to()` 调用点继续执行。
+
+**Case 1**：
+
+- 当目标线程与 `current` 不同时，先保存旧 `current` 指针，再在中断关闭的临界区内把 `current` 更新为目标线程，增加目标线程的 `runs`，构造正确的 Sv39 `satp`，刷新 TLB，并以旧线程和目标的 `context` 调用 `switch_to()`。
+
+**Case 2**：
+
+- 当目标线程与 `current` 相同，或调用者已经保证不需要切换时，不得恢复一个尚未初始化的 `context`，应直接返回并保持系统状态不变。
+
+**Case 3**：
+
+- `proc->pgdir` 为内核页表物理地址，而不是内核页表虚拟地址。切换到内核线程时仍需按真实字段完成 Sv39 `satp` 编码，不能错误地直接把页表虚拟地址写入 `satp`。
+
+**Requirements**：
+
+- `current` 必须在调用 `switch_to()` 前更新，因为 `forkret()` 会使用 `current->tf`。
+- `current`、`satp` 和实际寄存器上下文的更新必须作为一个整体受到中断保护。
+- 必须刷新 TLB，防止地址空间切换后继续使用旧页表翻译。
+- 保存旧线程 context 和恢复新线程 context 的工作交给 `switch_to()`，`proc_run()` 不得自行展开该汇编逻辑。
+
+## switch_to
+
+**Pre-Condition**：
+
+- 参数按照 RISC-V C 调用约定传入：`a0 = from`，`a1 = to`。
+- `from` 指向当前线程有效的 `struct context`。
+- `to` 指向目标线程已经初始化完成的 `struct context`。
+- 目标线程第一次运行时，`context.ra` 已设置为 `forkret`。
+
+**Post-Condition**：
+
+- `from` 中保存当前线程的 `ra`、`sp` 和 `s0~s11`。
+- CPU 从 `to` 中恢复同一组寄存器。
+- 函数通过 `ret` 跳转到恢复后的 `ra`。
+- 当前线程以后再次被切换回来时，能够从本次 `switch_to()` 调用之后继续执行。
+- 新线程第一次被切换进来时，能够通过恢复后的 `ra` 进入 `forkret`。
+
+**Case 1**：
+
+- 切换到已经运行过的线程时，目标 `context` 中保存的是该线程上次让出 CPU 时的返回地址和内核栈指针。恢复后应回到该线程此前的 `switch_to()` 返回位置，继续执行原调用链。
+
+**Case 2**：
+
+- 切换到首次运行的内核线程时，目标 `context.ra` 为 `forkret`，`context.sp` 指向该线程 trapframe。恢复后应进入 `forkret`，再由 `forkrets` 和 `__trapret` 完成首次运行。
+
+**Case 3**：
+
+- `switch_to()` 返回旧线程时，不得破坏旧线程的 callee-saved 寄存器。调用者保存寄存器由 C 编译器和调用约定负责，因此汇编不需要保存全部通用寄存器。
+
+**Requirements**：
+
+- 必须严格使用 `struct context` 的实际字段顺序，在 RV64 下每个字段占 8 字节。
+- 保存顺序应为 `ra`、`sp`、`s0`、`s1`、…、`s11`；恢复时读取相同偏移。
+- 函数参数来自 `a0/a1`，不得错误地从堆栈读取参数。
+- 只能使用内联汇编文件或合法的汇编语法；不得用 C 函数模拟寄存器切换。
+- 不得修改 trapframe 的保存/恢复布局，也不得重复执行 `__trapret`。
+
+## cpu_idle
+
+**Pre-Condition**：
+
+- `current` 已指向 idleproc。
+- `proc_init()` 已完成，至少存在 initproc。
+- 时钟中断和 Trap 入口已经可用。
+- 该函数由 `kern_init()` 最后调用。
+
+**Post-Condition**：
+
+- 函数永不正常返回。
+- 当 `current->need_resched != 0` 时调用 `schedule()`。
+- 没有调度需求时，空闲循环继续等待新的中断或调度需求。
+
+**Case 1**：
+
+- 当 `current->need_resched` 非零时，立即调用 `schedule()`，由调度器选择并切换到可运行线程。
+
+**Case 2**：
+
+- 当当前进程不需要重新调度时，保持空闲等待。可以使用 `wfi` 等待中断，也可以使用等价循环；不得在没有调度需求时执行 `proc_run()` 或主动修改其他线程状态。
+
+**Case 3**：
+
+- 从其他线程切回 idleproc 后，`cpu_idle()` 应继续检查 `need_resched`，从而允许后续再次发生调度。
+
+**Requirements**：
+
+- `cpu_idle()` 必须声明为不会返回，不能落入未定义行为或返回值路径。
+- 空闲循环中不得忙等访问无效内存。
+- 不得在 `cpu_idle()` 中直接选择线程、写 `satp` 或操作寄存器上下文，这些职责分别属于 `schedule()`、`proc_run()` 和 `switch_to()`。
+
+## proc_init
+
+**Pre-Condition**：
+
+- 现有 `proc_init()` 已经完成 idleproc 与 initproc 的创建和登记。
+- `kernel_thread()` 的第三个参数仍为现有 `clone_flags` 值 `0`。
+
+**Post-Condition**：
+
+- 通过 `kernel_thread(init_main, ...)` 创建 initproc 时，第二个参数改为字符串字面量 `"Hello world!!"`。
+- `initproc` 的 PID、状态、父进程、trapframe、context、进程链表和哈希表登记结果保持不变。
+- 调度到 initproc 后，`init_main` 能输出课程要求的 `To U: "Hello world!!".`。
+
+**Case 1**：
+
+- 正常初始化时，idleproc、current、initproc 的关系与现有实现完全一致，仅修正传给 init_main 的参数。
+
+**Case 2**：
+
+- 不得通过修改 `init_main()` 的方式硬编码输出字符串，也不得通过修改评分脚本规避问题；应从创建 initproc 的真实调用参数上修正。
+
+**Requirements**：
+
+- 除 `kernel_thread(init_main, ...)` 的参数外，不得修改已有 `proc_init()` 的初始化顺序和字段设置。
+- 不得改变 initproc 的 PID 分配或 `find_proc()` 查找流程。
+
+## 模块整体 Requirements
+
+- 调度测试会在 `init_main` 开始时创建两个内核线程，并在有限次 `schedule()` 调用内要求两个线程都被执行，因此调度顺序必须能够沿 `proc_list` 轮转。
+- `schedule()`、`proc_run()` 和首次上下文切换链路必须能成功到达 `kernel_thread_entry`，并最终执行 `init_main`。
+- 内核线程共享内核地址空间，但仍应按照 PCB 的 `pgdir` 字段完成页表切换。
+- 不得修改 Lab2/Lab3 已完成的物理内存、页表映射、Trap 入口和异常处理代码。
+- 不得新增动态内存分配或进程退出回收逻辑。
+- 最终应满足以下评分输出：
+
+```text
+[Test PMM] PASS
+[Test Process Create] PASS
+[Test Schedule] PASS
+Total Score: 30/30
+```

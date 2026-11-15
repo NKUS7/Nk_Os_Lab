@@ -379,7 +379,7 @@ void proc_init(void)
 
     current = idleproc;
 
-    pid = kernel_thread(init_main, NULL, 0);
+    pid = kernel_thread(init_main, "Hello world!!", 0);
     if (pid <= 0)
     {
         panic("create init_main failed.\n");
@@ -397,3 +397,38 @@ void proc_init(void)
 }
 
 //LAB4 function3 YOUR CODE
+//艾思奇 2410796
+
+void
+proc_run(struct proc_struct *proc) {
+    if (proc != current) {
+        bool intr_flag;
+        struct proc_struct *prev = current;
+        uintptr_t new_satp;
+
+        local_intr_save(intr_flag);
+        {
+            current = proc;
+            proc->runs++;
+
+            new_satp = ((uintptr_t)SATP_MODE_SV39 << 60) |
+                       (proc->pgdir >> RISCV_PGSHIFT);
+            write_csr(satp, new_satp);
+            flush_tlb();
+
+            switch_to(&prev->context, &proc->context);
+        }
+        local_intr_restore(intr_flag);
+    }
+}
+
+void
+cpu_idle(void) {
+    while (1) {
+        if (current->need_resched) {
+            schedule();
+        } else {
+            asm volatile("wfi");
+        }
+    }
+}

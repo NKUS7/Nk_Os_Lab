@@ -12,7 +12,7 @@
 
 | 成员 | 负责的练习/模块 |
 |------|----------------|
-| 2410796-艾思奇 |  |
+| 2410796-艾思奇 | 功能模块三，challenge |
 | 2412806-阳雨洁 | 功能模块一、功能模块二 |
 
 
@@ -380,23 +380,148 @@ schedule() / proc_run() 、
 
 ---
 
-### 功能模块三：[进程调度与上下文切换]（待完成）
+### 功能模块三：[进程调度与上下文切换]
 
 **负责人：** [2410796-艾思奇]
 
 #### 模块功能描述
 
-（待补充：`schedule()`、`proc_run()`、`switch_to()`、`cpu_idle()` 等函数的实现思路，以及与 `proc_list`、`need_resched`、Round-Robin 调度的关系。）
+**需要实现/修改的函数：**
+
+```c
+void cpu_idle(void);
+void schedule(void);
+void proc_run(struct proc_struct *proc);
+void switch_to(struct context *from, struct context *to);
+```
+
+**功能说明：**
+
+本模块负责把功能模块二中创建出来的内核线程真正交给 CPU 执行。页表映射模块提供了地址映射能力，进程创建模块构造了 PCB、内核栈、trapframe 和 context；本模块则在此基础上完成调度选择、地址空间切换和底层寄存器上下文切换，使系统从“拥有多个可运行线程”推进到“多个线程能够轮流占用 CPU”。
+
+该模块在整个系统中的作用如下：
+
+```text
+kern_init
+    -> cpu_idle
+    -> schedule
+    -> proc_run
+    -> switch_to
+    -> forkret
+    -> forkrets / __trapret
+    -> kernel_thread_entry
+    -> 线程入口函数 fn(arg)
+```
+
+- `cpu_idle()`：作为 idleproc 的运行主体，循环检查 `current->need_resched`。存在调度需求时调用 `schedule()`；没有调度需求时执行 `wfi` 等待中断，避免无意义地持续占用 CPU。
+- `schedule()`：实现简单的 Round-Robin/FIFO 调度。函数在关闭中断的临界区内清除当前线程的 `need_resched`，根据 `current` 是否为 `idleproc` 决定链表的搜索起点，然后在 `proc_list` 中寻找下一个处于 `PROC_RUNNABLE` 状态的线程。
+- `proc_run()`：负责更新当前线程、增加目标线程的运行次数、把目标 PCB 的 `pgdir` 编码为 Sv39 `satp`、刷新 TLB，最后调用 `switch_to()` 完成上下文切换。
+- `switch_to()`：使用 RISC-V 64 位汇编保存旧线程的 `ra/sp/s0~s11`，并恢复目标线程的同一组寄存器。第一次切换到新线程时，恢复后的 `ra` 指向 `forkret`，从而接入功能模块二已经构造好的首次运行链路。
+
+**调度选择规则：**
+
+- `current == idleproc` 时，从 `proc_list` 链表头之后开始查找。
+- `current != idleproc` 时，从 `current->list_link` 的下一个节点开始查找，实现循环轮转。
+- 遍历时跳过链表头、空闲线程和所有非 `PROC_RUNNABLE` 节点。
+- 如果找不到其他可运行线程，则使用 `idleproc` 作为保底。
+- `idleproc` 不参与普通轮转候选，否则其他线程让出 CPU 后可能反复先切回 idleproc，而 idleproc 又没有新的调度触发器，导致其他就绪线程长期得不到执行。
+
+**上下文切换关系：**
+
+- `proc_run()` 必须在调用 `switch_to()` 之前更新 `current`，因为 `forkret()` 通过 `current->tf` 取得目标线程的 trapframe。
+- `satp` 使用 Sv39 模式，页表根节点来自 `proc->pgdir`，不能把页表虚拟地址直接写入 `satp`。
+- `switch_to()` 只保存 callee-saved 寄存器；caller-saved 寄存器由 C 编译器和函数调用约定负责。
+- 首次运行链路为 `switch_to → forkret → forkrets → __trapret → kernel_thread_entry → fn(arg)`；已经运行过的线程再次被调度时，则从上次 `switch_to()` 的返回位置继续执行。
+
+此外，`proc_init()` 中创建 initproc 时，应向 `kernel_thread()` 传入 `"Hello world!!"`，使 `init_main()` 输出课程评分要求的字符串。该修改只影响初始化参数，不改变 idleproc/initproc 的创建和登记流程。
 
 #### 最终提示词
 
-（待补充）
+完整提示词见 `report/prompt.md` 的「功能模块三」，核心任务如下：
+
+````markdown
+[PROMPT]
+**任务**：修改 `kern/schedule/sched.c`、`kern/process/proc.c` 和 `kern/process/switch.S`，实现 `schedule()`、`proc_run()`、`cpu_idle()` 与 `switch_to()`，并修正 `proc_init()` 创建 initproc 时传入的启动参数。调度器负责从 `proc_list` 中选择下一个可运行线程，`proc_run()` 负责切换当前线程和 Sv39 页表，`switch_to()` 负责底层寄存器现场保存与恢复，`cpu_idle()` 负责空闲等待和触发调度。
+
+**操作要求**：你必须在项目中修改实际文件，而不是仅展示代码。保留现有实现，只在文件中标有 `LAB4 function3 YOUR CODE` 的位置补全功能，并仅对 `kernel_thread(init_main, ...)` 的参数作必要修改。不得修改已经完成的物理内存管理、页表映射、Trap 入口、`do_fork()`、`copy_thread()` 和 `wakeup_proc()`；不得把本模块扩展为用户进程、系统调用、按需分页或进程退出回收机制。实现前必须依据工程中真实的 `struct proc_struct`、`struct context`、`proc_list`、`current`、`idleproc`、`PROC_RUNNABLE`、`SATP_MODE_SV39`、`RISCV_PGSHIFT`、`local_intr_save/restore`、`write_csr()`、`flush_tlb()` 和 `switch_to()` 等定义，不得臆造字段布局或 Sv39 编码。
+
+**输出要求**：直接进行文件操作。调度必须采用简单的 Round-Robin/FIFO 策略；普通轮转不得优先选中 idleproc，只有找不到其他可运行线程时才回退到 idleproc。`proc_run()` 必须在切换到目标线程前更新 `current`，切换页表后刷新 TLB。`switch_to()` 必须按 `ra/sp/s0~s11` 的顺序保存和恢复上下文，使首次运行的线程能够进入 `forkret`。完成后应保证工程能够通过 Makefile 编译链接，并通过 `make grade` 中的 PMM、进程创建和调度测试。
+````
 
 #### 实现迭代过程
 
-（待补充）
+本模块的实现经历了 2 次编码迭代，过程如下：
 
 ---
+
+##### 第一次迭代
+
+实现前先阅读了 `kern/schedule/sched.c`、`kern/process/proc.c`、`kern/process/proc.h`、`kern/process/switch.S`、`kern/trap/trapentry.S`、`kern/sync/sync.h`、`kern/mm/pmm.h` 和 `libs/riscv.h`，确认了以下事实：
+
+- `proc_list` 保存所有 PCB，链表节点通过 `le2proc(le, list_link)` 转换回 `struct proc_struct`。
+- `current` 在 `proc_init()` 中被置为 `idleproc`，目标线程第一次运行时由 `forkret()` 使用 `current->tf`。
+- `struct context` 的字段依次为 `ra/sp/s0~s11`，RV64 下每个字段占 8 字节。
+- `kernel_thread()` 已经把新线程的 `context.ra` 设置为 `forkret`，把 `context.sp` 设置为新线程 trapframe 的地址。
+- `SATP_MODE_SV39` 为 8，`RISCV_PGSHIFT` 为 12；Sv39 `satp` 应包含模式字段和页表根节点的 PPN。
+- `local_intr_save/restore` 可以保存当前中断状态，并在临界区结束后恢复，适用于保护调度选择和上下文切换过程。
+
+据此实现：
+
+- `schedule()`：清除 `current->need_resched`，根据当前线程确定链表搜索起点，寻找下一个 `PROC_RUNNABLE` 线程，并在必要时调用 `proc_run()`。
+- `proc_run()`：在关闭中断的临界区中保存旧 `current`，更新 `current` 和 `runs`，写入 Sv39 `satp`，刷新 TLB，并调用 `switch_to(&prev->context, &proc->context)`。
+- `switch_to()`：将 `ra/sp/s0~s11` 保存到 `from`，再从 `to` 恢复这些寄存器，最后通过 `ret` 返回到目标线程的 `context.ra`。
+- `cpu_idle()`：使用不会返回的循环检查 `need_resched`，需要时调度，空闲时执行 `wfi`。
+- `proc_init()`：将 `kernel_thread(init_main, NULL, 0)` 修正为 `kernel_thread(init_main, "Hello world!!", 0)`。
+
+**第一轮结果：**
+
+- 完整工程能够编译、汇编并链接，原先缺少的 `cpu_idle`、`schedule`、`proc_run` 和 `switch_to` 符号均已解析。
+- 第一次运行 `make grade` 时，PMM 与进程创建测试通过，但调度测试因 idleproc 参与普通轮转而停滞。
+
+---
+
+##### 第二次迭代
+
+**遇到的问题：**
+
+- 问题一：第一次实现完成后，PMM 和进程创建测试通过，但调度测试停在测试线程运行之前，串口持续输出时钟中断信息，`initproc` 没有完成输出。
+- 原因分析：测试创建两个线程后，从 initproc 的下一个链表节点开始轮转时先遇到处于 `PROC_RUNNABLE` 状态的 idleproc。第一次实现把 idleproc 当作普通候选切入；切入后 idleproc 的 `need_resched` 已经被清除，`cpu_idle()` 进入 `wfi`，没有新的调度触发器，其他测试线程因此无法继续运行。
+- 问题二：`proc_init()` 原本向 `kernel_thread(init_main, ...)` 传入 `NULL`，导致 `init_main()` 使用 `%s` 打印参数时输出 `"(null)"`，不满足评分脚本要求的 `To U: "Hello world!!".`。
+
+**问题解决策略：**
+
+- 针对问题一：调整 `schedule()` 的候选条件，普通轮转只选择非 idleproc 的 `PROC_RUNNABLE` 线程；只有遍历完整个链表仍未找到其他可运行线程时，才把 idleproc 作为保底。这样 idleproc 仍能承担空闲线程职责，但不会抢占普通就绪线程的执行机会。
+- 针对问题二：从 initproc 的真实创建路径修正参数，改为 `kernel_thread(init_main, "Hello world!!", 0)`，不通过修改 `init_main()` 或评分脚本规避问题。
+- 为保证切换链路正确：在调用 `switch_to()` 前先更新 `current`，确保 `forkret()` 使用目标线程的 trapframe；写入 Sv39 `satp` 后执行 TLB 刷新；`switch_to()` 严格按 `struct context` 的字段顺序保存和恢复寄存器。
+
+**最终结果：**
+
+- `kern/schedule/sched.c`、`kern/process/proc.c` 和 `kern/process/switch.S` 通过 Makefile 编译、汇编和链接。
+- `schedule()` 能从 idleproc 切换到 initproc，并在 initproc 创建的三个测试线程之间完成 Round-Robin 轮转。
+- `switch_to()` 能正确接入 `forkret → forkrets → __trapret → kernel_thread_entry → fn(arg)` 首次运行链路。
+- `make grade` 的三个测试项全部通过：
+
+```text
+-check PMM:                                OK
+-check Process Create:                     OK
+-check Schedule:                           OK
+Total Score: 30/30
+```
+
+**关键改进点总结：**
+
+1. [将调度选择、页表切换和寄存器切换分层：`schedule()` 只选择线程，`proc_run()` 更新运行环境，`switch_to()` 只保存和恢复上下文。]
+2. [idleproc 只作为无其他可运行线程时的保底，避免普通 Round-Robin 被空闲线程打断。]
+3. [在切换前更新 `current`，保证首次进入 `forkret()` 时能够取得目标线程的 trapframe。]
+4. [使用真实 Sv39 `satp` 编码并在切换后刷新 TLB，保证地址空间切换后不使用旧翻译。]
+5. [只保存 callee-saved 寄存器，符合 RISC-V 调用约定和 uCore 的 `struct context` 设计。]
+6. [通过修正 initproc 的实际启动参数满足评分输出要求，而不是修改测试逻辑。]
+
+---
+
+### 扩展练习 Challenge
+
+
 
 ## 五、测试与验证
 
@@ -428,13 +553,17 @@ undefined reference to `cpu_idle'
 
 ### 2. make qemu 运行截图
 
-（待补充：功能模块三完成后运行 `make qemu`，展示 `idleproc`/`initproc` 的创建与调度输出。）
+![alt text](image/image.png)
+
+![alt text](image/image-1.png)
 
 ### 3. make grade 测试结果
 
-（待补充：功能模块三完成后运行 `make grade`，展示 Total Score 截图。）
+![alt text](image/image-2.png)
 
 ---
+
+
 
 ## 六、实验总结与收获
 
