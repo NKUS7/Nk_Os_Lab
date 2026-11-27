@@ -4,37 +4,31 @@
 
 | 项目 | 内容 |
 |------|------|
-| **实验名称** | Lab 4: [进程管理] |
+| **实验名称** | Lab 5: [用户进程管理] |
 | **小组成员** | 2410796-艾思奇、2412806-阳雨洁 |
-| **完成日期** | 2026-11-11 |
+| **完成日期** | 2026-11-27 |
 
 ### 小组分工
 
 | 成员 | 负责的练习/模块 |
 |------|----------------|
-| 2410796-艾思奇 | 功能模块三，challenge |
-| 2412806-阳雨洁 | 功能模块一、功能模块二 |
-
+| 2410796-艾思奇 | 功能模块四、分支任务 |
+| 2412806-阳雨洁 | 功能模块一、功能模块二、功能模块三 |
 
 ---
 
 ## 一、实验目的
 
-<!-- 说明本次实验的主要目标和预期成果 -->
-
-本实验的主要目的是：
-
-1. [理解 Sv39 多级页表的结构，掌握运行时建立、更新与撤销虚拟地址映射的方法]
-2. [理解进程控制块（PCB）、内核栈、trapframe 与 context 的组织方式]
-3. [掌握 idleproc 与 initproc 的创建流程，理解 kernel_thread → do_fork → copy_thread 的首次运行链路]
-4. [理解内核线程与用户进程的区别：内核线程仅运行在内核态、共享内核地址空间]
-5. [理解进程调度与上下文切换的基本原理，为后续实验中的用户进程、系统调用与缺页处理打基础]
+1. [理解 RISC-V 的 M/S/U 特权级划分，以及用户态与内核态之间通过异常/返回指令完成切换的机制]
+2. [掌握系统调用从用户态 `ecall`、Trap 入口、系统调用分发到 `sret` 返回用户态的完整闭环]
+3. [理解第一个用户进程的启动方式：内核线程通过 `kernel_execve → do_execve → load_icode` 建立用户地址空间，并借助 Trap 返回路径第一次进入用户态]
+4. [理解 `fork` 的进程复制链路：PCB、内核栈、trapframe、vma 与页表映射的按页复制]
+5. [理解进程退出、等待与回收的协作关系：`do_exit` 僵尸化、`do_wait` 收尾回收、`initproc` 托孤]
+6. [理解 Lab2/Lab3/Lab4 的前置代码如何支撑 Lab5 的系统调用、用户进程与地址空间管理]
 
 ---
 
 ## 二、实验环境
-
-你们使用的 AI 工具
 
 | 成员 | AI 编程工具 | 底层模型 | 备注 |
 |------|------------|---------|------|
@@ -52,50 +46,62 @@
 
 ### 2.1 本章节的逻辑主线
 
-- 本章实验的核心主题是操作系统的进程与线程管理。在前面的实验中，内核已经具备物理内存管理、基础页表机制和 Trap 处理能力，但仍然以单一执行流的方式运行，无法并发执行多个任务，也没有体现虚拟内存机制在进程/线程隔离中的作用。
+- 在 Lab1 中已经介绍过 RISC-V 的特权级：M 态运行固件 OpenSBI，负责早期引导并向 S 态提供服务接口；S 态是内核态，操作系统内核运行在此级别；U 态是用户态，运行权限受限的普通用户程序。Lab2～Lab4 完成的是物理内存管理、页表机制、Trap 闭环、内核线程与调度，这些工作全部发生在内核态。本章要把执行流真正推进到用户态，并让用户程序在内核的管理下运行。
 
-- Lab4 在此基础上完成两方面扩展：一是进一步完善虚拟内存管理，引入 `mm_struct` / `vma_struct`，为每个执行实体提供逻辑上的地址空间（本实验采用预映射方式，不涉及按需分页和页面置换）；二是引入内核线程机制，实现进程控制块、上下文切换和调度器，让多个内核线程轮流使用 CPU。
+- 用户程序要运行起来，首先需要编译器把源代码编译为可在 CPU 上执行的目标文件。这个 ELF 目标文件里既有可执行代码，也有描述内存布局的段信息（`p_va / p_offset / p_filesz / p_memsz` 等）。内核要做的是：为程序分配物理页、按 ELF 段建立虚拟地址映射、创建用户栈和进程控制块，最后通过调度让这个用户进程开始执行。
 
-- 需要特别注意：ucore 对线程和进程做了统一处理，都用 `proc_struct` 表示。由于所有内核线程共享同一个内核地址空间，它们从属于同一个唯一的内核进程。本实验创建的是内核线程，`current->mm == NULL`，`copy_mm()` 只保留接口形态。
+- 用户程序与内核程序有本质区别：用户程序运行在受限制的 U 态，不能直接分配内存、访问硬件或执行特权指令。因此“用户态如何获得内核服务”成为第一个核心问题。系统调用是连接用户态与内核态的桥梁：当用户程序调用 `cprintf` 时，用户库把输出请求转换为 `SYS_putc`，通过 `ecall` 指令触发异常，CPU 从 U 态提升到 S 态并跳转到 `stvec` 指向的 `__alltraps`，随后 `trap()` 按 `scause` 分派到 `exception_handler`，再由 `syscall()` 完成具体的内核语义，最后通过 `sret` 返回用户态。
+
+- 后续的用户进程可以从用户态陷入内核再返回用户态，但系统启动时一直处于内核态，如何第一次进入用户态？ucore 的做法是：内核线程 `user_main` 调用 `kernel_execve`，由 `do_execve/load_icode` 把用户程序的入口、用户栈指针和 `sstatus` 特权级信息写入当前内核线程的 trapframe，然后直接跳转到 `__trapret`，复用 Trap 返回路径执行 `sret`，从而第一次进入用户进程。
+
+- 进程退出：用户态 `exit` 只是把退出意图送进内核，真正的工作由 `do_exit` 完成：先回收用户地址空间和相关页表，再把当前进程标记为僵尸态并记录退出码；随后检查父进程是否在等待，若父进程处于 `WT_CHILD` 等待状态则唤醒它；如果当前进程还有子进程，则把这些子进程重新挂到 `initproc` 名下，避免留下无人管理的进程树分支；最后必须让出 CPU，由调度器选择下一个可运行进程。父进程会在 `do_wait` 中完成真正的收尾回收，包括清除进程树关系、释放内核栈和进程控制块。只要这条链路任意一环不一致，就可能出现僵尸进程、孤儿进程或父进程永远睡眠的问题。
+
+- 因此，本章可以归纳为四条主线：**用户态如何获得内核服务**、**第一个用户进程如何被启动**、**用户进程如何被复制**、**进程如何退出**。这四个问题分别对应本实验的四个功能模块。
 
 | 比较项 | 内核线程 | 用户进程 |
 |--------|----------|----------|
 | 运行模式 | 仅在内核态运行 | 在用户态和内核态之间切换 |
-| 地址空间 | 共享内核地址空间 | 拥有独立的用户虚拟地址空间 |
-
-- 本实验的最终目标是：系统启动后至少存在 `idleproc` 与 `initproc` 两个关键线程，并在调度器作用下让 `initproc` 被真正切换执行。
+| 地址空间 | 共享内核地址空间，`current->mm == NULL` | 拥有独立的用户虚拟地址空间和页表 |
+| 首次运行 | `forkret → kernel_thread_entry → fn(arg)` | `kernel_execve → __trapret → sret` 进入用户入口 |
+| 退出回收 | 仍由父进程 `do_wait` 回收 | 释放 mm 后僵尸化，由父进程 `do_wait` 回收 |
 
 ### 2.2 功能的逐步实现
 
-本章实验的推进顺序是：先补齐前序实验代码，再实现动态页表映射，随后构造 PCB 与内核线程，最后实现调度与上下文切换。具体步骤如下：
+本章实验的推进顺序是：先补齐前序实验代码，再实现异常入口与系统调用，随后打通第一个用户进程的启动链路，接着实现 `fork` 的进程复制，最后完成退出/等待/终止的进程生命周期闭环。具体步骤如下：
 
-    0. 前置工作：补齐 Lab2 / Lab3 的代码
+    0. 前置工作：补齐 Lab2 / Lab3 / Lab4 的代码
 
-        做了什么：把 Lab2 的 page_init()、Best-Fit 物理内存分配器，以及 Lab3 的 Trap 入口/上下文恢复与中断/异常处理代码补充到 Lab4 工程中。
+        做了什么：把 Lab2 的 First-Fit 物理内存分配器与 page_init()，Lab3 的 Trap 入口、上下文恢复和中断/异常处理，Lab4 的页表映射、调度与上下文切换、内核线程创建等代码补充到 Lab5 工程中。
 
-        为什么先做这个：Lab4 的 pmm_init()、时钟中断和进程切换都建立在物理内存管理、页表机制和 Trap 闭环之上；如果前置代码缺失，内核无法完成初始化，也无法进入调度流程。
+        为什么先做这个：Lab5 的 pmm_init()、页表建立、用户进程调度和 Trap 返回都建立在前序实验之上；如果前置代码缺失，内核无法完成初始化，也无法建立用户地址空间或进入调度流程。
 
-    1. 实现动态页表映射（功能模块一：page_insert / page_remove
+    1. 实现异常入口与系统调用分发（功能模块一）
 
-        做了什么：在 get_pte() 定位页表项的基础上，实现 page_insert() 建立/更新“虚拟地址 → 物理页”的映射，实现 page_remove() 幂等撤销映射，并维护物理页引用计数、PTE 权限位和 TLB 一致性。
+        做了什么：在 exception_handler 中识别 CAUSE_USER_ECALL，前移 sepc 并调用 syscall()；在 syscall() 中按工程真实的寄存器约定（系统调用号在 a0，参数在 a1～a5）分发到各 sys_* 函数，并把返回值写回 a0；各 sys_* 调用 do_exit/do_fork/do_wait/do_execve/do_yield/do_kill 等进程管理入口。
 
-        为什么接着实现这个：进程/线程的地址空间最终由页表描述；没有运行时建立和撤销映射的能力，就无法维护进程地址空间，也无法通过 check_pgdir() 等页表自检。
+        为什么接着实现这个：这是“用户态如何获得内核服务”的入口。没有系统调用链路，用户程序无法输出、fork、等待或退出，后续所有用户态测试都无法进行。
 
-    2. 实现 PCB 与内核线程创建（功能模块二：alloc_proc / proc_init / kernel_thread / do_fork / copy_thread / copy_mm）
+    2. 创建并加载第一个用户进程（功能模块二）
 
-        做了什么：实现 PCB 的分配与初始化；把当前执行现场包装成 idleproc；通过 kernel_thread(init_main, ...) 创建 initproc；完成 do_fork 的资源分配、内核栈建立、trapframe/context 构造、PID 分配、链表挂接和状态置位。
+        做了什么：实现 alloc_proc 与 kernel_thread 创建内核线程；init_main 创建 user_main 并通过 do_wait 收束启动流程；user_main 通过 KERNEL_EXECVE/KERNEL_EXECVE2 调用 kernel_execve；do_execve 回收旧 mm 后调用 load_icode；load_icode 解析 ELF、建立 vma、装载各段、创建用户栈并设置用户态 trapframe；kernel_execve 切换页表后跳转 __trapret，第一次 sret 进入用户态。
 
-        为什么然后实现这个：调度器必须要有可调度的 PCB；idleproc 和 initproc 是后续所有进程/线程创建与调度的起点。
+        为什么然后实现这个：系统启动后必须先有“第一个用户进程”，后续的 fork、wait、kill 才有对象。
 
-    3. 实现调度与上下文切换（功能模块三：schedule / proc_run / switch_to / cpu_idle）
+    3. 复制用户进程（功能模块三）
 
-        做了什么：实现 schedule() 的 Round-Robin 选择逻辑——先清除 current->need_resched；若 current 不是 idleproc，则从 current->list_link 的下一个节点开始遍历 proc_list；若 current 是 idleproc，则从链表头开始；找到第一个 PROC_RUNNABLE 的线程作为 next，若遍历完仍未找到则回退到 idleproc。实现 proc_run()——把 current 指向 next，切换页表（RISC-V 下由 next->pgdir 设置 satp），并调用 switch_to(&prev->context, &next->context) 完成上下文切换。实现 switch.S 中的 switch_to——按 struct context 的字段顺序保存 ra/sp/s0~s11，再从目标 context 恢复。实现 cpu_idle()——循环检查 current->need_resched，必要时调用 schedule()，使 CPU 在没有其他就绪线程时停留在 idle 循环。
+        做了什么：实现 do_fork 的完整创建流程（PCB、内核栈、trapframe、PID、哈希表、进程关系、可调度状态）；copy_mm 区分内核线程、CLONE_VM 共享与普通 fork 复制；dup_mmap 按 vma 复制区域；copy_range 按页分配新物理页、拷贝内容并以源权限建立目标映射。
 
-        为什么最后实现这个：只有在 PCB 与内核线程创建完成后，调度器才有对象可选；上下文切换也是验证“多执行流并发”的最后一步。调度器通过 proc_list 把 idleproc、initproc 以及后续创建的线程统一管理起来，使系统从单一执行流真正进入多线程轮转。
+        为什么接着实现这个：用户程序的并发与父子进程关系依赖 fork；只有复制出可调度的子进程，等待、退出与进程树回收才有实际意义。
 
-    4. 运行与评测
+    4. 实现退出、让出与终止（功能模块四）
 
-        做了什么：在模块三完成后运行 make qemu，观察内核启动、initproc 创建以及时钟中断输出；运行课程提供的测试（make grade），验证物理内存管理、进程创建和调度相关测试；保存运行与评分截图作为实验验证材料。
+        做了什么：do_exit 释放 mm、僵尸化、唤醒父进程、托孤子进程并让出 CPU；do_yield 设置 need_resched 触发重新调度；do_kill 标记 PF_EXITING 并在目标睡眠时唤醒；三者与 do_wait 的 WT_CHILD 等待/唤醒逻辑配合，形成进程生命周期闭环。
+
+        为什么最后实现这个：只有前面能创建、运行、复制进程，退出与回收才有完整的对象和关系；它也是进程生命周期中最后补齐的一环。
+
+    5. 运行与评测
+
+        做了什么：编译内核与用户程序，在 QEMU 中运行 hello、yield、exit、forktest、spin 等用户程序，并通过 make grade 检验系统调用、进程创建、复制与回收相关测试。
 
 ---
 
@@ -106,55 +112,104 @@
 每个功能模块或者练习中可能包含多项任务，请根据实际情况调整
 -->
 
-### 前置工作：补齐 Lab2 / Lab3 代码
+### 前置工作：补齐 Lab2 / Lab3 / Lab4 代码
 
 **负责人：** [2412806-阳雨洁]
 
 #### 模块功能描述
 
-Lab4 的工程骨架中保留了 `//lab2`、`//lab3` 标记，需要把前序实验已经完成的内容回填，保证 Lab4 能在 Lab2/Lab3 的可用状态上继续推进。
+Lab5 的工程骨架中保留了 `//lab2`、`//lab3`、`//lab4` 标记，需要把前序实验已经完成的内容回填，保证 Lab5 能在可运行的基础上继续推进。
 
 **需要补回的内容：**
 
 ```c
+// kern/mm/default_pmm.c
+// First-Fit 分配器的 init / init_memmap / alloc_pages / free_pages / nr_free_pages
+// 以及 default_pmm_manager 注册
+
 // kern/mm/pmm.c
 static void page_init(void);
-
-// kern/mm/default_pmm.c
-// Best-Fit 分配器的 init / init_memmap / alloc_pages / free_pages / nr_free_pages
-// 以及 default_pmm_manager 注册
+void page_remove(pde_t *pgdir, uintptr_t la);
+int  page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm);
 
 // kern/trap/trap.c
 void interrupt_handler(struct trapframe *tf);
 void exception_handler(struct trapframe *tf);
-static inline void trap_dispatch(struct trapframe *tf);
 
 // kern/trap/trapentry.S
 .macro RESTORE_ALL
 __alltraps
+
+// kern/schedule/sched.c
+void schedule(void);
+
+// kern/process/switch.S
+void switch_to(struct context *from, struct context *to);
+
+// kern/process/proc.c
+alloc_proc / copy_thread / do_fork / proc_init / proc_run / cpu_idle
 ```
 
 **功能说明：**
 
-- `page_init()`：从 DTB 读取物理内存范围，建立 `pages` 描述符数组，把内核镜像、OpenSBI 和描述符数组自身标记为 Reserved，再把剩余空闲页通过 `init_memmap()` 注册给 PMM。
-- Best-Fit 分配器：空闲块按物理地址有序组织；分配时扫描所有块，选择满足 `property >= n` 的最小空闲块；释放时按地址插入并合并前后相邻空闲块。
-- `interrupt_handler()` / `exception_handler()`：分别处理时钟中断、软件中断、断点异常、非法指令异常，并保证未知中断/异常走可返回的打印兜底路径。
-- `RESTORE_ALL` / `__alltraps`：按 `SAVE_ALL` 的实际布局恢复通用寄存器与 CSR，并在 Trap 入口把 trapframe 地址放入 `a0` 后调用 `trap()`。
+- `page_init()`：从 DTB 读取物理内存范围，在内核镜像之后建立 `pages` 描述符数组，把内核镜像、OpenSBI 和描述符数组自身标记为 Reserved，再把剩余空闲页通过 `init_memmap()` 注册给 PMM。
+- First-Fit 分配器：空闲块按物理地址有序组织；分配时从头扫描，选择第一个满足 `property >= n` 的块；释放时按地址插入并合并前后相邻空闲块。
+- `page_insert()` / `page_remove()`：在 `get_pte()` 定位页表项的基础上建立/更新或幂等撤销映射，维护物理页引用计数、PTE 权限位和 TLB 一致性。
+- `schedule()` / `switch_to()`：Round-Robin 选择下一个可运行线程（普通轮转跳过 idleproc），并按 `struct context` 的 `ra/sp/s0~s11` 顺序完成上下文保存与恢复。
+- `interrupt_handler()`：处理时钟中断（更新 ticks、设置下一次事件并触发调度）、软件中断，未知中断打印 trapframe。
+- `exception_handler()`：处理断点、非法指令等异常，并在 Lab5 中扩展用户态 `ecall` 与缺页异常。
 
-**补充说明：**
+#### 关于 RESTORE_ALL 的扩充
 
-- `default_pmm.c` 原有的 `basic_check()` 与 `best_fit_check()` 属于框架测试代码，未作修改。
-- `default_pmm.c` 中包含 `<best_fit_pmm.h>`，而 Lab4 工程原本缺少该头文件，因此按 Lab3 内容补入了 `kern/mm/best_fit_pmm.h`。
-- Lab4 的 `default_pmm_manager` 使用 Best-Fit 语义，`check` 指向已有的 `best_fit_check()`。
+原 Lab3 的 `RESTORE_ALL` 只适用于“纯内核、无用户态”的系统：它按 trapframe 恢复通用寄存器和 `sstatus/sepc`，但默认下一次陷入时仍然使用同一个内核栈。Lab5 引入用户态后，`SAVE_ALL` 采用如下方式区分来源：
+
+```asm
+csrrw sp, sscratch, sp
+bnez sp, _save_context
+_restore_kernel_sp:
+    csrr sp, sscratch
+_save_context:
+    ...
+```
+
+即：从用户态陷入时，`sscratch` 中保存的是内核栈顶，交换后 `sp` 指向内核栈；从内核态陷入时 `sscratch` 为 0，沿用当前栈。因此，**返回用户态之前必须把 `sscratch` 重新设置为本次陷入所用内核栈的栈顶**，否则下一次用户态陷入会把 trapframe 建到错误的栈上。
+
+扩充后的 `RESTORE_ALL` 逻辑为：
+
+```asm
+# 1. 恢复 sstatus、sepc（sret 依赖）
+LOAD s0, 32 * REGBYTES(sp)
+csrw sstatus, s0
+LOAD s0, 33 * REGBYTES(sp)
+csrw sepc, s0
+
+# 2. 根据 SPP 决定 sscratch
+LOAD s0, 32 * REGBYTES(sp)
+andi s0, s0, SSTATUS_SPP
+bnez s0, 2f                 # 返回内核态：sscratch = 0
+addi s0, sp, 36 * REGBYTES  # 返回用户态：sscratch = trapframe 基址 + 288
+csrw sscratch, s0
+j 3f
+2:
+csrw sscratch, x0
+3:
+
+# 3. 恢复 x1、x3~x31，最后恢复 x2(sp)
+...
+LOAD x2, 2 * REGBYTES(sp)
+```
+
+这样同时支持用户态与内核态两个方向的异常返回，并且与 `forkrets`、`kernel_execve` 中“把 `sp` 设为 `current->tf` 再跳 `__trapret`”的路径兼容。
 
 #### 实现结果
 
-- `pmm.c`、`default_pmm.c`、`trap.c`、`trapentry.S` 均使用 Lab4 Makefile 的参数单独编译通过。
-- 该部分完成后，Lab4 具备了物理内存管理、页表自检和 Trap 处理的基础，可以继续实现 Lab4 的页表映射与进程管理。
+- `default_pmm.c`、`pmm.c`、`trap.c`、`trapentry.S`、`sched.c`、`switch.S`、`proc.c` 均通过 Makefile 编译/汇编。
+- 该部分完成后，Lab5 具备了物理内存管理、页表映射、Trap 处理、内核线程与调度基础，可以继续实现用户进程与系统调用。
+- 编译兼容性补充：GCC 15 将 `int-conversion` 默认视为错误，骨架 `kmalloc.c` 中 `kva2page(kva)` 的 `uintptr_t → void *` 传参需要显式写为 `kva2page((void *)kva)`；该修改只影响编译，不改变语义。
 
 ---
 
-### 功能模块一：[页表映射的建立与撤销]
+### 功能模块一：[异常入口与系统调用分发]
 
 **负责人：** [2412806-阳雨洁]
 
@@ -163,43 +218,48 @@ __alltraps
 **需要实现/修改的函数：**
 
 ```c
-static inline void page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep);
-void page_remove(pde_t *pgdir, uintptr_t la);
-int  page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm);
+void exception_handler(struct trapframe *tf);
+void syscall(void);
+static int sys_exit(uint64_t arg[]);
+static int sys_fork(uint64_t arg[]);
+static int sys_wait(uint64_t arg[]);
+static int sys_exec(uint64_t arg[]);
+static int sys_yield(uint64_t arg[]);
+static int sys_kill(uint64_t arg[]);
+static int sys_getpid(uint64_t arg[]);
+static int sys_putc(uint64_t arg[]);
+static int sys_pgdir(uint64_t arg[]);
 ```
 
 **功能说明：**
 
-本模块负责在现有多级页表框架上建立、更新和撤销“线性地址 → 物理页”的映射，是虚拟内存管理与进程地址空间能够工作的基础。
+本模块负责把用户态的一次 `ecall` 变成一次真正的内核服务调用，并把结果送回用户态。它是“用户态如何获得内核服务”的入口。
 
     该模块在整个系统中的作用：
 
-        定位页表项：page_insert/page_remove 都必须通过 get_pte() 定位 la 对应的 PTE；page_insert 使用 create=1，必要时分配中间级页表页；page_remove 使用 create=0，不分配新页表。
+        异常入口识别：SAVE_ALL 建立 trapframe 后，trap() 按 scause 分派；exception_handler 判断是否为 CAUSE_USER_ECALL，只有用户态 ecall 才进入系统调用，避免把内核态 ecall 或其他异常误当系统调用。
 
-        建立/更新映射：page_insert 成功定位 PTE 后，对新物理页 page_ref_inc()，再把 PTE 写为 pte_create(page2ppn(page), PTE_V | perm)，从而同时设置物理页号、有效位和调用者要求的权限位。
+        sepc 前移：RISC-V 的 sepc 指向触发异常的 ecall 指令本身，而 x86 的 int 指令硬件会保存下一条指令地址。因此必须在识别到用户态 ecall 后执行 tf->epc += 4，否则 sret 返回后会重复执行同一条 ecall。
 
-        撤销映射：page_remove 在 PTE 有效时取出对应物理页，清空 PTE，调用 page_ref_dec()；引用计数降为 0 时 free_page() 释放物理页，并执行 tlb_invalidate()。
+        取号与取参：本工程用户库 user/libs/syscall.c 把系统调用号放在 a0，把参数 a[0]..a[4] 放在 a1..a5。syscall() 必须按这个真实约定从 current->tf 取号，并以 &tf->gpr.a1 作为参数数组起点。
+
+        分发表边界：syscalls[] 使用指定初始化，未实现的编号为 NULL；分发前检查 num < NUM_SYSCALLS && syscalls[num] != NULL，非法编号返回 -E_INVAL，不越界访问。
+
+        返回值：统一写入 tf->gpr.a0，sret 后用户库从 a0 读取返回值。
 
     需要特别处理的场景：
 
-        原地址已映射同一物理页：page_insert 先 page_ref_inc() 再 page_ref_dec()，净效果为 0，只更新权限位，避免同一页被重复计数。
+        用户指针校验：sys_wait 的状态码指针、sys_exec 的程序名指针属于用户地址，必须结合当前进程 mm 和 user_mem_check 做可写/可读校验，不能直接信任。
 
-        原地址已映射其他物理页：先对新页 page_ref_inc()，再通过 page_remove_pte() 撤销旧映射（递减旧页引用、必要时释放、清 PTE、失效 TLB），最后写入新 PTE。
+        exec 的特殊性：本工程没有面向用户的 SYS_exec 封装，用户程序由内核线程通过 kernel_execve 装载；sys_exec 仍然保留完整的参数校验与 do_execve 转发。
 
-        中间级页表分配失败：get_pte(..., 1) 返回 NULL 时直接返回 -E_NO_MEM，此时尚未修改引用计数或页表，不会留下半完成映射。
-
-        幂等删除：page_remove 对 get_pte(..., 0) 的 NULL 结果、以及 *ptep 无效的情况都会安静返回；重复调用不会重复递减引用计数。
-
-        TLB 一致性：任何 PTE 写入（新建、更新、清空）之后，都对 la 执行 tlb_invalidate()，避免硬件继续使用旧翻译。
+        fork 的 trapframe 复制：由于 sepc 在 exception_handler 中、do_fork 之前就已经前移，子进程复制到的 trapframe 不会再次执行 ecall。
 
     与其他模块的交互关系：
 
-        上游：get_pte() 负责 Sv39 三级页表遍历与中间级页表分配；pte2page() 把 PTE 还原为 struct Page；page_ref_inc()/page_ref_dec() 维护引用计数。
+        上游：SAVE_ALL/__alltraps 建立 trapframe；trap() 按 scause 分派。
 
-        下游：check_pgdir()、check_boot_pgdir() 和 test_lab4_pmm_basic() 通过 page_insert/page_remove 验证映射、引用计数和权限位的正确性。
-
-        与进程的关系：进程的 pgdir（页目录物理地址）最终由这些映射接口维护；本实验创建的是内核线程，暂时共享内核页表。
-
+        下游：do_exit、do_fork、do_wait、do_execve、do_yield、do_kill 提供进程管理语义；cputchar 完成字符输出；print_pgdir 输出页表信息。
 
 #### 最终提示词
 
@@ -207,65 +267,21 @@ int  page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm);
 
 ````markdown
 [PROMPT]
-**任务**：修改文件 `kern/mm/pmm.c`，实现 `page_insert` 与 `page_remove` 两个函数。`page_insert` 负责在现有多级页表框架上建立或更新“线性地址 → 物理页”的映射，并同步维护物理页引用计数、页表项权限位与 TLB 状态；`page_remove` 负责安全撤销已建立的映射，作为幂等删除接口，同时正确递减引用计数并失效 TLB。
+**任务**：修改 `kern/trap/trap.c` 中的 `void exception_handler(struct trapframe *tf)`，以及 `kern/syscall/syscall.c` 中的 `void syscall(void)`、`static int sys_exit(uint64_t arg[])`、`static int sys_fork(uint64_t arg[])`、`static int sys_wait(uint64_t arg[])`、`static int sys_exec(uint64_t arg[])`、`static int sys_yield(uint64_t arg[])`、`static int sys_kill(uint64_t arg[])`、`static int sys_getpid(uint64_t arg[])`、`static int sys_putc(uint64_t arg[])`、`static int sys_pgdir(uint64_t arg[])`。实现用户态通过 `ecall` 发起系统调用后，经异常入口识别、系统调用分发、内核语义落地，最终把返回值写回用户态 trapframe 的完整闭环。
 
-**操作要求**：你必须在项目中修改实际文件 `kern/mm/pmm.c`，保留文件中的现有代码，只在 `page_insert`、`page_remove` 及其附近位置进行修改和补充。不要删除既有逻辑，不要修改无关文件，不要修改 `trapentry.S`、`swap.c` 等无关模块。必须先阅读并严格依据工程中已有的 `get_pte`、`pte_create`、`pte2page`、`page_ref_inc`、`page_ref_dec`、`set_page_ref`、`alloc_page`、`free_page`、`tlb_invalidate`、`flush_tlb`、`struct Page`、`struct Page *pages`、`boot_pgdir_va`、`PDE/PTE` 类型定义以及 `PTE_V/PTE_U/PTE_W/PTE_R` 等宏进行实现；不得自行假设与实际页表布局、权限位或引用计数语义不一致的行为。不得修改上述已有接口的签名、语义和 `struct Page` 的定义。实现方式不限定为某一种固定代码序列，但必须保证“定位页表项 → 建立/更新或删除映射 → 维护引用计数 → 失效 TLB → 返回状态”的闭环一致。
+**操作要求**：必须先阅读工程实际代码，严格依据 `struct trapframe`、`current->tf`、`libs/unistd.h`、`user/libs/syscall.c` 中真实系统调用号、参数寄存器约定和返回寄存器约定进行实现。保留文件中现有逻辑，只补全或完善上述函数及必要内部辅助逻辑；不要删除既有逻辑，不要修改无关文件。`exception_handler` 只重点处理 `CAUSE_USER_ECALL` 这一类情况，识别到用户态系统调用后必须按实际字段将 `epc/sepc` 前移，避免返回后重复执行同一条 `ecall`。`syscall()` 从当前进程 trapframe 取出系统调用号和参数并分发，系统调用号通常由 `a0` 保存、参数由 `a1` 到 `a5` 保存，但必须以工程真实封装为准。分发表必须保证边界正确，未实现或非法编号不得当作有效请求处理。涉及用户指针的参数不得直接信任，必须结合 `user_mem_check` 和当前进程地址空间做合法性判断。所有返回值必须写回用户可见的返回寄存器，具体字段以实际 trapframe 定义为准，不得硬编码臆造。
 
-**输出要求**：直接进行文件操作，使用下面 [RELY]、[GUARANTEE]、[SPECIFICATION] 部分提供的信息，以工程真实代码为准，不要引入无关功能。
+**输出要求**：直接进行文件操作，以工程真实代码为准修改上述实际文件；不要引入无关功能；不要修改 `struct trapframe`、用户态系统调用封装和既有函数签名。
 ````
-
-#### 实现迭代过程
-
-本模块的实现经历了 [1] 次编码迭代，过程如下：
-
----
-
-##### 第一次迭代
-
-实现前先阅读了 `kern/mm/pmm.c`、`kern/mm/pmm.h`、`kern/mm/mmu.h` 和 `kern/mm/memlayout.h`，确认了以下事实：
-
-- `get_pte(pgdir, la, create)` 已经完成 Sv39 三级页表遍历；`create=1` 时会调用 `alloc_page()` 分配中间级页表，并可能返回 `NULL`。
-- `pte_create(ppn, type)` 的参数是 PPN，并且内部已经执行 `(ppn << PTE_PPN_SHIFT) | PTE_V | type`。
-- `page_ref_dec(page)` 只返回递减后的引用计数，不会自动释放物理页。
-- `free_page(page)` 是 `free_pages(page, 1)` 的宏。
-- `tlb_invalidate(pgdir, la)` 使用 `sfence.vma` 失效单个地址的 TLB。
-
-据此实现：
-
-- `page_remove_pte()`：PTE 有效时取得物理页，`page_ref_dec()`；计数为 0 时 `free_page()`；清空 `*ptep`；执行 `tlb_invalidate()`。
-- `page_remove()`：`get_pte(..., 0)` 判空后调用 `page_remove_pte()`，因此中间级页表不存在、PTE 无效或重复删除都安全返回。
-- `page_insert()`：先 `get_pte(..., 1)`，失败返回 `-E_NO_MEM`；`page_ref_inc()` 后检查旧 PTE：同一页则 `page_ref_dec()` 抵消，不同页则调用 `page_remove_pte()` 撤销旧映射；最后写入新 PTE 并 `tlb_invalidate()`。
-
-**遇到的问题：**
-
-- 问题一：把 `pte_create` 描述为接收物理地址 `pa` 和 `perm`，与工程真实接口不一致。
-- 原因分析：工程中的 `pte_create` 接收的是 PPN，并且已经包含 `PTE_V`；如果按提示词直接传 `page2pa(page)`，会导致页号被重复左移。
-- 问题二：认为 `page_ref_dec` 可能触发释放，但工程实现只递减计数。
-- 原因分析：引用计数接口与释放策略是分离的；需要在本模块内判断计数是否归零并调用 `free_page()`。
-
-**问题解决策略：**
-
-- 针对问题一：以工程真实代码为准，使用 `pte_create(page2ppn(page), PTE_V | perm)`。
-- 针对问题二：在 `page_remove_pte()` 中显式判断 `page_ref_dec(page) == 0`，再调用 `free_page(page)`。
-- 针对同一页重复映射：先 `page_ref_inc()` 再 `page_ref_dec()`，保证净引用计数不变，同时统一走“写 PTE + 失效 TLB”的路径。
 
 **最终结果：**
 
-- `kern/mm/pmm.c` 使用 Lab4 Makefile 的编译参数单独编译通过。
-- 完成本模块后，完整链接中 `page_insert`、`page_remove` 的未定义符号全部消失。
-- 从接口行为上满足 `check_pgdir()`、`check_boot_pgdir()` 与 `test_lab4_pmm_basic()` 对映射、引用计数、权限位和 TLB 一致性的要求。
-
-**关键改进点总结：**
-
-1. [以工程真实接口为准：`pte_create` 传 PPN 并依赖其内置的 `PTE_V`，没有按提示词的伪接口臆造。]
-2. [引用计数与释放分离：`page_ref_dec` 只递减，计数为 0 时由本模块显式 `free_page`。]
-3. [同一物理页重复映射时净计数为 0，只更新权限位。]
-4. [所有 PTE 写入后统一 `tlb_invalidate`，保证 TLB 与页表一致。]
-5. [`page_remove` 对不存在/无效映射安静返回，保证幂等性。]
+- `kern/trap/trap.c` 与 `kern/syscall/syscall.c` 编译通过，完整工程链接通过。
+- 静态核对注入的 `test_lab5_syscall()`：设置 `cause = CAUSE_USER_ECALL, epc = 0x1000, a0 = SYS_getpid` 后，`exception_handler` 使 `epc == 0x1004` 且 `a0 == current->pid`；再次以非法编号 0 调用返回 `-E_INVAL`。
 
 ---
 
-### 功能模块二：[内核线程创建与登记]
+### 功能模块二：[创建加载第一个用户进程]
 
 **负责人：** [2412806-阳雨洁]
 
@@ -274,113 +290,240 @@ int  page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm);
 **需要实现/修改的函数：**
 
 ```c
+static int init_main(void *arg);
 static struct proc_struct *alloc_proc(void);
-void proc_init(void);
-int  kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags);
-int  do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
-static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf);
-static int  copy_mm(uint32_t clone_flags, struct proc_struct *proc);
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags);
+int do_wait(int pid, int *code_store);
+static int user_main(void *arg);
+static int kernel_execve(const char *name, unsigned char *binary, size_t size);
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
+static int load_icode(unsigned char *binary, size_t size);
 ```
 
 **功能说明：**
 
-本模块负责把系统从“已经能运行内核代码”推进到“已经能创建并登记多个内核线程”，是调度的前提。
+本模块负责把系统从“内核线程已经可以调度”推进到“第一个用户程序真正在 U 态执行”，并保证用户程序退出后父进程能够等待回收。
 
-- `alloc_proc()`：通过 `kmalloc` 分配 `proc_struct`，整体清零后设置 `state = PROC_UNINIT`、`pid = -1`、`kstack = 0`、`need_resched = 0`、`parent = NULL`、`mm = NULL`、`tf = NULL`、`pgdir = boot_pgdir_pa`、`flags = 0`，并保证 `context`、`name`、`list_link/hash_link` 处于安全空白状态。
-- `proc_init()`：初始化 `proc_list` 与 `hash_list`；创建 `idleproc`（`pid = 0`、`PROC_RUNNABLE`、`kstack = bootstack`、`need_resched = 1`、`pgdir = boot_pgdir_pa`），挂入链表/哈希表，`nr_process++`，置 `current = idleproc`；随后通过 `kernel_thread(init_main, NULL, 0)` 创建 `initproc`，并用 `find_proc()` 取回指针、命名 `"init"`。
-- `kernel_thread()`：构造局部 `trapframe` 模板：`epc = kernel_thread_entry`、`s0 = fn`、`s1 = arg`、`a0 = 0`；`status` 从 `sstatus` 读取后置 `SSTATUS_SPP | SSTATUS_SPIE`、清 `SSTATUS_SIE`；调用 `do_fork(clone_flags, 0, &tf)` 并返回 PID。
-- `do_fork()`：按“分配 PCB → 设置 parent → 分配内核栈 → copy_mm → copy_thread → 分配 PID 并挂入 proc_list/hash_list → wakeup_proc”的顺序创建线程；前 3 步失败时按逆序释放资源，不挂链表、不递增 `nr_process`。
-- `copy_thread()`：在 `proc->kstack + KSTACKSIZE` 顶部放置 `trapframe`，复制模板（`tf == NULL` 时清零）；`a0 = 0`；`gpr.sp = (esp == 0) ? proc->tf : esp`；`context.ra = forkret`，`context.sp = proc->tf`。
-- `copy_mm()`：本实验为内核线程，`proc->mm = NULL`，成功返回 0，保留后续扩展接口。
+    该模块在整个系统中的作用：
 
-**首次运行链路：**
+        alloc_proc：分配并初始化 PCB，包括 state/pid/runs/kstack/need_resched/parent/mm/context/tf/pgdir/flags/name/exit_code/wait_state/进程树指针，为后续 fork 与 exec 提供干净对象。
 
-```text
-schedule() / proc_run() 、
-    -> switch_to(&prev->context, &next->context)
-    -> next->context.ra == forkret
-    -> forkret() -> forkrets(current->tf)
-    -> __trapret -> RESTORE_ALL -> sret
-    -> kernel_thread_entry: move a0, s1; jalr s0
-    -> fn(arg)
-```
+        kernel_thread：把内核函数入口 fn、参数 arg 写入 trapframe 的 s0/s1，把 epc 设为 kernel_thread_entry，构造 S 态返回现场，然后交给 do_fork。
 
-**idleproc / initproc / current 的关系：**
+        init_main：作为启动控制线程，创建 user_main 内核线程，并通过 while (do_wait(0, NULL) == 0) schedule() 收束所有用户进程；最后打印退出信息。
 
-- `idleproc` 不是普通 fork 产物，而是把 `kern_init` 以来的当前执行现场包装成第 0 个内核线程；其 `kstack` 直接复用启动栈 `bootstack`。
-- `initproc` 通过 `kernel_thread(init_main, NULL, 0)` 创建，走完整的 `kernel_thread → do_fork → copy_thread` 路径，`parent` 为 `idleproc`。
-- `current` 在 `proc_init()` 中指向 `idleproc`，之后由调度器在切换到新线程时更新。
+        user_main：选择嵌入在内核镜像中的用户程序二进制（测试时使用 KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE)，默认使用 KERNEL_EXECVE(hello)），调用 kernel_execve。
+
+        kernel_execve：先 do_execve 完成映像替换；成功后把 sp 设为 current->tf 并跳转 __trapret，复用 Trap 返回路径完成 sret，第一次进入用户态。
+
+        do_execve：校验程序名；若当前进程已有旧 mm，先切回内核页表，递减引用计数并按需 exit_mmap/put_pgdir/mm_destroy；然后调用 load_icode 装载新程序，最后更新进程名。
+
+        load_icode：创建 mm 与页目录；解析 ELF 头和程序头；对每个 PT_LOAD 段建立 vma、按页分配物理页并拷贝文件内容（BSS 部分清零）；建立用户栈 vma 并预映射栈顶 4 页；设置当前 mm/pgdir、切换 satp，并把用户入口、用户栈指针和 sstatus 特权级写入 trapframe。
+
+    需要特别处理的场景：
+
+        ELF 段地址不一定页对齐：本工程用户程序入口在 0x800020，p_va 带 0x20 偏移，因此拷贝时必须按 PGOFF(to) 写入 page2kva 对应偏移，不能简单从页首拷贝。
+
+        拷贝目标不能依赖当前页表：执行 load_icode 时 satp 可能仍指向 boot_pgdir 或旧 mm，用户虚拟地址尚不可用，因此必须通过 page2kva(page) 直接访问新分配的物理页。
+
+        返回用户态的中断窗口：trapframe 的 status 必须设置 SPP=0、SPIE=1、SIE=0；SIE 若为 1，RESTORE_ALL 先写 sstatus 后恢复寄存器的过程中可能被中断打断。
+
+        do_wait 的用户指针：code_store 非空时先 user_mem_check；无子进程时返回 -E_BAD_PROC，有子进程但未退出时进入 WT_CHILD 睡眠，被唤醒后重新扫描。
+
+    与其他模块的交互关系：
+
+        上游：proc_init 创建 idleproc/initproc；kernel_thread 来自 Lab4；调度器负责在 init_main 与 user_main 之间切换。
+
+        下游：do_wait 与 do_exit 共同完成僵尸回收；load_icode 依赖 mm_create/setup_pgdir/mm_map/pgdir_alloc_page/page_insert 等地址空间接口。
 
 #### 最终提示词
 
-完整提示词见 `report/prompt.md` 的「功能模块二」，核心任务如下：
-
 ````markdown
 [PROMPT]
-**任务**：修改文件 `kern/process/proc.c`，实现 `alloc_proc`、`proc_init`、`kernel_thread`、`do_fork`、`copy_thread`、`copy_mm` 六个函数。本模块负责把系统从“已经能运行内核代码”推进到“已经能创建并登记多个内核线程”：`alloc_proc` 得到一个干净的进程控制块；`proc_init` 把当前执行现场包装成 `idleproc` 并创建第一个真正的内核线程 `initproc`；`kernel_thread` 把函数入口和参数整理成线程首次运行所需的临时上下文；`do_fork` 把上下文、内核栈、PID、链表、状态位等资源组合成一个可运行实体；`copy_thread` 把 trapframe 和 context 安放到新线程自己的内核栈上；`copy_mm` 在当前实验阶段承担地址空间处理接口的占位作用。
+**任务**：修改 `kern/process/proc.c` 中的 `static int init_main(void *arg)`、`static struct proc_struct *alloc_proc(void)`、`int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)`、`int do_wait(int pid, int *code_store)`、`static int user_main(void *arg)`、`static int kernel_execve(const char *name, unsigned char *binary, size_t size)`、`int do_execve(const char *name, size_t len, unsigned char *binary, size_t size)`、`static int load_icode(unsigned char *binary, size_t size)`。实现从内核线程启动过渡到第一个用户程序真正执行，并保证用户程序退出后父进程可等待回收的完整启动链。
 
-**操作要求**：你必须在项目中修改实际文件 `kern/process/proc.c`，保留文件中的现有代码，只在上述函数及其附近位置进行修改和补充。不要删除既有逻辑，不要修改无关文件，不得修改 `switch.S`、`trapentry.S`、`trap.c`、`pmm.c` 等无关模块。必须先阅读并严格依据工程中已有的 `struct proc_struct`、`struct context`、`struct trapframe`、`list_entry_t`、`proc_list`、`hash_list`、`idleproc`、`initproc`、`current`、`nr_process`、`bootstack`、`boot_pgdir_pa`、`kernel_thread_entry`、`forkret`、`forkrets`、`SSTATUS_SPP/SPIE/SIE` 等实际定义与符号进行实现；不得自行假设与实际结构布局、字段偏移、上下文保存顺序或符号名不一致的行为。
+**操作要求**：必须先阅读工程实际代码，严格依据已有 `proc_struct`、`mm_struct`、`vma_struct`、`trapframe`、ELF 结构、`KERNEL_EXECVE`/`KERNEL_EXECVE2` 宏、`KSTACKSIZE`、`USTACKTOP`、`USTACKSIZE`、`SSTATUS_SPP`、`SSTATUS_SPIE`、`SSTATUS_SIE`、`PTE_U` 等真实定义实现。保留现有代码，只补全或完善上述函数及必要内部逻辑；不要删除既有逻辑，不要修改无关文件，不要修改既有函数签名和 `struct trapframe` 布局。
 
-**输出要求**：直接进行文件操作，使用 [RELY]、[GUARANTEE]、[SPECIFICATION] 部分提供的信息，以工程真实代码为准，不要引入无关功能。
+`kernel_execve` 不能只调用 `do_execve`：成功后必须把 `sp` 设为 `current->tf` 并跳转 `__trapret`，借助 Trap 返回路径完成 `sret`，第一次进入用户态。`load_icode` 必须正确解析 ELF、建立虚拟内存布局、装入代码段和数据段（BSS 清零）、创建用户栈，并把用户入口、用户栈指针和 `sstatus` 特权级信息设置到实际 trapframe 字段中；由于装载时 satp 仍指向 boot/旧页表，写入目标必须通过 `page2kva(page)` 直接访问物理页，并按 `PGOFF(p_va)` 处理非页对齐的段。`do_execve` 替换当前进程映像时必须先切回内核页表并回收旧 `mm`，再装载新程序。`do_wait` 必须保证父子关系、僵尸态回收和 `WT_CHILD` 睡眠唤醒逻辑一致，用户状态码指针非空时先用 `user_mem_check` 校验。
+
+**输出要求**：直接进行文件操作，以工程真实代码为准修改实际文件；不要引入无关功能；不得修改 `do_execve`、`kernel_thread`、`do_wait` 等既有函数签名，不得臆造 trapframe 字段偏移。
 ````
 
 #### 实现迭代过程
 
-本模块的实现经历了 [1] 次编码迭代，过程如下：
+本模块的实现经历了 1 次编码迭代，过程如下：
 
 ---
 
 ##### 第一次迭代
 
-实现前先阅读了 `kern/process/proc.c`、`kern/process/proc.h`、`kern/trap/trap.h`、`kern/process/entry.S`、`kern/process/switch.S`、`kern/trap/trapentry.S`、`kern/mm/pmm.h` 与 `kern/sync/sync.h`，确认了以下事实：
+实现前先阅读了 `kern/process/proc.c`、`kern/process/proc.h`、`kern/process/entry.S`、`kern/trap/trapentry.S`、`kern/mm/vmm.c`、`kern/mm/pmm.c`、`kern/mm/memlayout.h`、`libs/elf.h`、`kern/process/switch.S`，确认了以下事实：
 
-- `struct proc_struct` 的字段顺序为 `state/pid/runs/kstack/need_resched/parent/mm/context/tf/pgdir/flags/name/list_link/hash_link`。
-- `struct context` 只保存 `ra/sp/s0~s11` 共 14 个 callee-saved 寄存器。
-- `kernel_thread_entry` 位于 `kern/process/entry.S`：`move a0, s1; jalr s0; jal do_exit`。
-- `forkret` 调用 `forkrets(current->tf)`；`forkrets` 位于 `trapentry.S`，执行 `move sp, a0; j __trapret`。
-- `boot_pgdir_pa` 的实际类型是 `uintptr_t`，不是提示词中的 `pde_t *`。
-- `alloc_page()` 是无参数宏；`setup_kstack()`/`put_kstack()` 已在文件中提供。
-- `local_intr_save/local_intr_restore` 可用于保护 PID 分配与链表挂接。
+- `KERNEL_EXECVE`/`KERNEL_EXECVE2` 宏已经定义在 `proc.c` 中，测试构建通过 `-DTEST=xxx -DTESTSTART=... -DTESTSIZE=...` 选择嵌入二进制。
+- `kernel_execve` 在骨架中未声明；它是 `static` 函数，且必须在 `user_main` 使用宏之前定义或声明。
+- `forkrets` 位于 `trapentry.S`：`move sp, a0; j __trapret`；`__trapret` 执行 `RESTORE_ALL` 后 `sret`。
+- 用户 ELF 的 `p_va` 为 `0x800020`，`p_offset` 为 `0x1020`，即段起始不页对齐；`testbss` 的 BSS 段 `p_filesz = 0`、`p_memsz = 0x400000`。
+- `SATP_MODE_SV39 = 8`，`RISCV_PGSHIFT = 12`；satp 的低位是页表根 PPN。
+- `read_csr(sstatus)` 在 `kernel_execve` 路径中可能已经置位 SIE，因此构造用户 trapframe 时必须显式清 SIE。
 
 据此实现：
 
-- `alloc_proc()`：`kmalloc` + `memset` + 逐字段初始化；失败返回 `NULL`。
-- `copy_mm()`：内核线程场景下 `proc->mm = NULL`，返回 0。
-- `copy_thread()`：在 `proc->kstack + KSTACKSIZE` 顶部放置 trapframe；复制模板或清零；`a0 = 0`；`gpr.sp` 对内核线程设为 trapframe 地址；`context.ra = forkret`、`context.sp = proc->tf`。
-- `do_fork()`：7 步创建流程；`alloc_proc`/`setup_kstack`/`copy_mm` 失败时跳转到对应清理标签；PID 分配、`hash_proc`、`list_add`、`nr_process++` 放在关中断临界区；最后 `wakeup_proc()`。
-- `kernel_thread()`：构造 trapframe 模板并调用 `do_fork(clone_flags, 0, &tf)`。
-- `proc_init()`：初始化 `proc_list`/`hash_list`；创建并登记 `idleproc`，置 `current`；通过 `kernel_thread(init_main, ...)` 创建 `initproc`，`find_proc` 取回并命名。
+- `alloc_proc()`：`kmalloc` + `memset` 清零，逐字段设置 `PROC_UNINIT/pid=-1/kstack=0/need_resched=0/parent=NULL/mm=NULL/tf=NULL/pgdir=boot_pgdir_pa/flags=0/exit_code=0/wait_state=0`，并初始化 `list_link/hash_link`。
+- `kernel_thread()`：构造 trapframe，`epc = kernel_thread_entry`、`s0 = fn`、`s1 = arg`，`status` 置 `SPP|SPIE` 并清 `SIE`，调用 `do_fork(clone_flags, 0, &tf)`。
+- `user_main()`：`#ifdef TEST` 使用 `KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE)`，否则使用 `KERNEL_EXECVE(hello)`；失败则 panic。
+- `init_main()`：打印 initproc 信息，`kernel_thread(user_main, NULL, 0)`；`while (do_wait(0, NULL) == 0) schedule();`；打印 `all user-mode processes have quit.` 与 `init check memory pass.`。
+- `do_execve()`：`user_mem_check` 校验名字；截断到 `PROC_NAME_LEN`；旧 mm 存在时先写 satp 切回 `boot_pgdir_pa` 并 `flush_tlb()`，再 `mm_count_dec` 与清理；调用 `load_icode`；`set_proc_name`。
+- `load_icode()`：创建 mm/pgdir；校验 ELF；对每个 `PT_LOAD` 建立 vma、按页 `pgdir_alloc_page`、`memset` 清零、按 `PGOFF(to)` 从内核二进制拷贝 `p_filesz` 范围内的内容；建立用户栈 vma 并预映射 4 页；设置 `current->mm/pgdir`、切换 satp；把 `tf->gpr.sp=USTACKTOP`、`tf->epc=e_entry`、`tf->status=(sstatus & ~(SPP|SIE)) | SPIE`。
+- `kernel_execve()`：`static int`；`do_execve(name, strlen(name), binary, size)` 成功后执行内联汇编 `mv sp, current->tf; j __trapret`。
+- `do_wait()`：校验 `code_store`；按 pid 或 `cptr` 链查找僵尸子进程；有子进程但未退出时置 `PROC_SLEEPING/WT_CHILD` 并 `schedule()`，被唤醒后重试；回收时 `unhash_proc/remove_links` 放在关中断临界区，随后 `put_kstack/kfree`。
 
 **遇到的问题：**
 
-- 问题一：把 `boot_pgdir_pa` 写成 `pde_t *`，实际工程中是 `uintptr_t`。
-- 原因分析：`proc->pgdir` 也是 `uintptr_t`，直接赋 `boot_pgdir_pa` 即可，不能按指针类型处理。
-- 问题二：`copy_thread` 的 `tf` 参数可能为 `NULL`，直接解引用会崩溃。
-
+- 问题一：`load_icode` 若通过用户虚拟地址 `memcpy((void *)to, ...)` 拷贝段内容，会因 satp 尚未切换到新 mm 而访问失败或写错地址。
+- 原因分析：装载阶段 CPU 仍在 boot/旧页表上，新 mm 的用户地址尚未生效；必须通过 `page2kva()` 走内核直接映射。
+- 问题二：`load_icode` 构造的 `tf->status` 若直接继承 `sstatus.SIE=1`，`RESTORE_ALL` 先写 sstatus 再恢复寄存器期间可能被中断打断。
+- 原因分析：此时 `sscratch` 还未设置到用户返回所需的内核栈顶；必须清 SIE，使 `sret` 之后再通过 SPIE 打开中断。
+- 问题三：提示词未强调 `do_wait` 的 `code_store` 是用户指针。
 
 **问题解决策略：**
 
-- 针对问题一：以工程真实类型为准，`proc->pgdir = boot_pgdir_pa`。
-- 针对问题二：在 `copy_thread` 中先判断 `tf != NULL`，否则 memset 整个 trapframe，再设置 `a0/sp/context`。
-
+- 针对问题一：拷贝目标统一使用 `page2kva(page) + PGOFF(to)`，既避开当前 satp，也正确处理 `0x800020` 这类非页对齐段。
+- 针对问题二：`tf->status = (read_csr(sstatus) & ~(SSTATUS_SPP | SSTATUS_SIE)) | SSTATUS_SPIE`，并同步修正提示词。
+- 针对问题三：在 `do_wait` 内对非空 `code_store` 执行 `user_mem_check(mm, (uintptr_t)code_store, sizeof(int), 1)`。
+- 针对 `kernel_execve`：以 `static int` 定义，在 `do_execve` 成功后复用 `__trapret`，不自行构造一份重复的返回汇编。
 
 **最终结果：**
 
-- `kern/process/proc.c` 使用 Lab4 Makefile 的编译参数单独编译通过。
-- 完成本模块后，完整链接中 `proc_init` 的未定义符号消失。
-- 静态核对 `test_lab4_process_create()` 的断言：`idleproc` 的 `pid/state/kstack/parent/mm/tf/runs/flags/context.ra` 与 `initproc` 的 `pid/state/parent/mm/context.ra/sp` 均已满足。
+- `kern/process/proc.c` 编译通过，完整工程链接通过；`kernel_execve` 的 `static` 声明与 `user_main` 的宏调用顺序正确。
+- 静态核对注入的 `test_lab5_process_create()`：idleproc 的 `pid/state/mm/tf` 与 initproc 的 `parent/state/context.ra/context.sp` 均满足断言。
+- 静态核对 `load_icode`：用户入口 0x800020、用户栈顶 0x80000000、`status` 的 SPP=0/SPIE=1/SIE=0 均按要求写入 trapframe。
 
 **关键改进点总结：**
 
-1. [以工程真实结构为准：`boot_pgdir_pa` 是 `uintptr_t`，trapframe/context 字段偏移严格按实际定义。]
-2. [首次运行链路完整：`context.ra = forkret`、`context.sp = tf`、`gpr.sp = tf`，与 `forkrets/__trapret/kernel_thread_entry` 配合。]
-3. [资源清理干净：`do_fork` 前 3 步失败时逆序释放内核栈与 PCB，不挂链表、不递增计数。]
-4. [`copy_thread` 对 `tf == NULL` 做了保护，避免空指针。]
-5. [按实验要求登记 idleproc，并记录其与经典 ucore 调度实现的差异。]
+1. [`load_icode` 通过 `page2kva()` 直接访问物理页，正确处理非页对齐段和 BSS。]
+2. [用户 trapframe 显式清 SIE、置 SPIE，避免 RESTORE_ALL 恢复现场期间被中断。]
+3. [第一次进入用户态复用 `__trapret`，与 fork 的首次运行链路保持一致。]
+4. [旧 mm 回收前先切回内核页表，避免在已释放页表上继续运行。]
+5. [`do_wait` 对用户状态码指针做合法性校验，保证 badarg 等用例的错误语义。]
 
 ---
 
-### 功能模块三：[进程调度与上下文切换]
+### 功能模块三：[复制用户进程]
+
+**负责人：** [2412806-阳雨洁]
+
+#### 模块功能描述
+
+**需要实现/修改的函数：**
+
+```c
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc);
+int dup_mmap(struct mm_struct *to, struct mm_struct *from);
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+```
+
+**功能说明：**
+
+本模块负责把父进程的执行环境复制成子进程：创建子进程控制块、内核栈、trapframe 和用户地址空间映像，使子进程可被调度并具有标准 `fork` 语义（父进程返回子进程 PID，子进程返回 0）。
+
+    该模块在整个系统中的作用：
+
+        do_fork：进程复制总入口。依次完成 MAX_PROCESS 检查、alloc_proc、设置 parent、setup_kstack、copy_mm、copy_thread；在关中断临界区内分配 PID、挂入哈希表和进程树（set_links）；最后 wakeup_proc 让子进程可调度，并返回 PID。
+
+        copy_mm：决定地址空间策略。内核线程（current->mm == NULL）直接置 proc->mm = NULL；CLONE_VM 时共享父进程 mm 并递增引用计数；普通 fork 时新建 mm/pgdir，在 lock_mm 保护下调用 dup_mmap，成功后再递增引用计数。
+
+        dup_mmap：按 vma 粒度遍历父进程的 mmap_list，为每个 vma 创建相同区间和权限的新 vma 并插入目标 mm，保持区间有序；随后对该区间调用 copy_range 复制实际页映射。
+
+        copy_range：按页粒度复制。对源页表中有效的 PTE，确保目标页表存在，分配新物理页，用 page2kva 取得源/目标页的内核地址并 memcpy 整页，再以源 PTE 的权限位 page_insert 到目标页表。源页不存在时跳过；分配失败返回 -E_NO_MEM。
+
+    需要特别处理的场景：
+
+        内核线程与共享地址空间：copy_mm 必须区分 oldmm == NULL 与 CLONE_VM，不能把内核线程误当作普通用户进程复制。
+
+        引用计数：普通 fork 的新 mm 在 dup_mmap 成功后才 mm_count_inc；CLONE_VM 共享 oldmm 时才递增 oldmm 的计数；失败路径必须 exit_mmap/put_pgdir/mm_destroy。
+
+        trapframe 与首次运行：copy_thread 把 tf 复制到子进程内核栈顶，a0 置 0，用户 fork 保留用户 sp，context.ra=forkret、context.sp=proc->tf，保证首次调度从 forkret 进入 __trapret。
+
+        并发保护：PID 分配、hash_proc、set_links 放在 local_intr_save/restore 临界区；mm 的复制由 mm_lock 保护。
+
+    与其他模块的交互关系：
+
+        上游：alloc_proc/setup_kstack/copy_thread 来自 Lab4 的进程创建框架；get_pid/set_links/hash_proc 维护进程树与 PID。
+
+        下游：copy_range 依赖 get_pte/page_insert/page2kva/pte2page/alloc_page；do_wait/do_exit 依赖 do_fork 建立的父子关系。
+
+#### 最终提示词
+
+````markdown
+[PROMPT]
+**任务**：实现 `kern/process/proc.c` 中的 `int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)`、`static int copy_mm(uint32_t clone_flags, struct proc_struct *proc)`，新增 `kern/mm/vmm.c` 中的 `int dup_mmap(struct mm_struct *to, struct mm_struct *from)`，新增 `kern/mm/pmm.c` 中的 `int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)`。实现父进程执行环境复制成子进程的完整链路：创建子进程控制块、内核栈、trapframe 和用户地址空间映像，使子进程可被调度并具有标准 `fork` 语义。
+
+**操作要求**：必须先阅读工程实际代码，严格依据已有 `proc_struct`、`mm_struct`、`vma_struct`、`trapframe`、页表操作和锁接口实现。保留现有代码，只补全或完善上述函数及必要内部逻辑；不要删除既有逻辑，不要修改无关文件，不要修改上述函数签名。注意：`dup_mmap` 与 `copy_range` 在骨架中只有声明、没有实现，本模块需要新增其定义。
+
+`do_fork` 不能只做页表复制，还必须保证 trapframe、内核栈、进程关系、PID、哈希表和可调度状态正确建立；PID 分配、`hash_proc`、`set_links` 应在关中断临界区内完成。`copy_mm` 要区分内核线程（`current->mm == NULL`）、`CLONE_VM` 共享地址空间和普通 fork 复制地址空间三条路径，并正确维护 `mm_struct` 引用计数；普通 fork 的 `dup_mmap` 应在 `lock_mm/unlock_mm` 保护下进行。`dup_mmap` 按 vma 粒度复制父进程合法虚拟内存区域，保持区间顺序和权限一致。`copy_range` 按页粒度复制页面内容并建立新的页表映射：源页不存在时跳过；目标页表或物理页分配失败返回 `-E_NO_MEM`；源页存在时用 `page2kva` 拷贝整页，并以源 PTE 的权限建立目标映射。本实验没有写时复制，`share` 暂不改变复制策略。
+
+**输出要求**：直接进行文件操作，以工程真实代码为准修改实际文件；允许且需要新增 `kern/mm/pmm.c` 中的 `copy_range`，但不得引入与进程复制无关功能；不得修改既有函数签名，不得臆造页表或 trapframe 布局。
+````
+
+#### 实现迭代过程
+
+本模块的实现经历了 1 次编码迭代，过程如下：
+
+---
+
+##### 第一次迭代
+
+实现前先阅读了 `kern/process/proc.c`、`kern/process/proc.h`、`kern/mm/vmm.c`、`kern/mm/vmm.h`、`kern/mm/pmm.c`、`kern/mm/pmm.h`、`kern/mm/mmu.h`、`kern/mm/memlayout.h`、`kern/sync/sync.h`、`kern/process/switch.S`，确认了以下事实：
+
+- `dup_mmap` 在 `vmm.h` 中有声明，但 `vmm.c` 中没有定义；`copy_range` 在 `pmm.h` 中有声明，但 `pmm.c` 中没有定义，二者都需要新增。
+- `copy_range` 的 `share` 参数在本实验没有实际语义；源码中需要显式 `(void)share` 或注释说明。
+- `get_pte(from, start, 0)` 不分配页表，返回 `NULL` 表示该地址所在二级页表不存在，可以整段跳过；`get_pte(to, start, 1)` 会为目标分配页表。
+- `pte2page(*ptep)` 要求 PTE 有效；`page_insert` 内部会递增引用计数、撤销旧映射并失效 TLB。
+- `mm_count` 在 `mm_create` 后为 0；`exit_mmap` 断言 `mm_count == 0`，因此错误清理必须在 `mm_count_inc` 之前。
+- `struct context` 为 `ra/sp/s0~s11`；`copy_thread` 已提供，首次运行链路为 `forkret → forkrets → __trapret → sret`。
+
+据此实现：
+
+- `do_fork()`：检查 MAX_PROCESS；`alloc_proc`；设置 `parent = current`；`setup_kstack`；`copy_mm`；`copy_thread`；关中断临界区内 `get_pid/hash_proc/set_links`；`wakeup_proc`；返回 `proc->pid`。失败路径按 `put_kstack → kfree` 逆序清理。
+- `copy_mm()`：`oldmm == NULL` 时置 `proc->mm = NULL` 返回 0；`CLONE_VM` 时共享 oldmm；否则 `mm_create → setup_pgdir → lock_mm(oldmm) + dup_mmap + unlock_mm`；成功后 `mm_count_inc`、设置 `proc->mm` 与 `proc->pgdir = PADDR(mm->pgdir)`；失败路径 `exit_mmap → put_pgdir → mm_destroy`。
+- `dup_mmap()`：遍历 `from->mmap_list`，对每个 vma 用 `vma_create(vm_start, vm_end, vm_flags)` 创建新 vma，`insert_vma_struct` 插入目标 mm，再调用 `copy_range(to->pgdir, from->pgdir, start, end, 0)`。
+- `copy_range()`：断言页对齐与 USER_ACCESS；循环中 `get_pte(from, start, 0)` 为空则跳过 `PTSIZE`；有效 PTE 时 `get_pte(to, start, 1)` 确保目标页表，取 `perm = *ptep & PTE_USER`，`alloc_page` 新页，`memcpy(page2kva(npage), page2kva(page), PGSIZE)`，`page_insert(to, npage, start, perm)`；分配或插入失败返回 `-E_NO_MEM`，插入失败时释放新页。
+
+**遇到的问题：**
+
+- 问题一：骨架中 `dup_mmap`/`copy_range` 只有声明没有实现，按提示词的“修改”理解会找不到函数体。
+- 原因分析：这两个函数在 Lab4 阶段未引入，Lab5 需要新增定义；`vmm.h`/`pmm.h` 的声明只是接口占位。
+- 问题二：`copy_range` 的 `share` 参数在本实验没有写时复制语义，若按“共享”实现会破坏 fork 的地址空间独立性。
+- 原因分析：Lab5 尚无 swap/COW，只能始终复制物理页；`share` 保留为未来扩展接口。
+- 问题三：`dup_mmap` 或 `copy_range` 中途失败时，已经插入的 vma 与已分配的页需要清理，否则会留下重叠区域或泄漏页。
+- 原因分析：错误路径必须回到 `copy_mm` 的 `bad_dup_cleanup_mmap`，由 `exit_mmap/put_pgdir/mm_destroy` 统一清理。
+
+**问题解决策略：**
+
+- 针对问题一：在 `vmm.c` 新增 `dup_mmap` 定义，在 `pmm.c` 新增 `copy_range` 定义，保持与头文件声明一致。
+- 针对问题二：`copy_range` 首行 `(void)share;` 并注释说明本实验不使用写时复制，始终分配新页并整页复制。
+- 针对问题三：`dup_mmap` 返回 `-E_NO_MEM`，`copy_mm` 统一走 `bad_dup_cleanup_mmap`；`copy_range` 在 `page_insert` 失败时先 `free_page(npage)` 再返回。
+- 针对目标页表：先用 `get_pte(to, start, 1)` 确保目标页表存在，再 `page_insert`，与 `page_insert` 内部逻辑一致。
+
+**最终结果：**
+
+- `kern/process/proc.c`、`kern/mm/vmm.c`、`kern/mm/pmm.c` 编译通过，完整工程链接通过。
+- `do_fork` 的失败路径、`copy_mm` 的三条分支和 `dup_mmap` 的 vma 复制均与 `do_wait`/`do_exit` 的父子关系、引用计数语义一致。
+- `copy_range` 能处理源页不存在、目标页表分配失败、物理页分配失败三种情况，不建立无效映射。
+
+**关键改进点总结：**
+
+1. [明确 `dup_mmap` 与 `copy_range` 是新增实现，而不是修改已有函数。]
+2. [`copy_mm` 区分内核线程、CLONE_VM 共享与普通 fork 三条路径，引用计数与错误清理一致。]
+3. [mm 复制在 `lock_mm` 保护下进行，PID/哈希表/进程树在关中断临界区完成。]
+4. [`copy_range` 通过 `page2kva` 拷贝整页，权限取源 PTE 的 `PTE_USER` 位，保证语义一致。]
+5. [`share` 在本实验不启用 COW，始终复制，避免误共享。]
+6. [分配/插入失败返回 `-E_NO_MEM` 并释放新页，不留下半完成映射。]
+
+---
+
+### 功能模块四：[其余系统调用功能]
 
 **负责人：** [2410796-艾思奇]
 
@@ -389,258 +532,113 @@ schedule() / proc_run() 、
 **需要实现/修改的函数：**
 
 ```c
-void cpu_idle(void);
-void schedule(void);
-void proc_run(struct proc_struct *proc);
-void switch_to(struct context *from, struct context *to);
+int do_exit(int error_code);
+int do_yield(void);
+int do_kill(int pid);
 ```
 
 **功能说明：**
 
-本模块负责把功能模块二中创建出来的内核线程真正交给 CPU 执行。页表映射模块提供了地址映射能力，进程创建模块构造了 PCB、内核栈、trapframe 和 context；本模块则在此基础上完成调度选择、地址空间切换和底层寄存器上下文切换，使系统从“拥有多个可运行线程”推进到“多个线程能够轮流占用 CPU”。
+本模块负责进程生命周期中的退出、主动让出 CPU 和终止指定进程三类动作，并与 `do_wait`、调度器和资源回收逻辑形成闭环。
 
-该模块在整个系统中的作用如下：
+    该模块在整个系统中的作用：
 
-```text
-kern_init
-    -> cpu_idle
-    -> schedule
-    -> proc_run
-    -> switch_to
-    -> forkret
-    -> forkrets / __trapret
-    -> kernel_thread_entry
-    -> 线程入口函数 fn(arg)
-```
+        do_exit：用户态 exit 的最终落点。先保护 idleproc/initproc 不被普通退出路径销毁；若当前进程有 mm，先切回内核页表，递减引用计数，按需 exit_mmap/put_pgdir/mm_destroy；然后把进程置为 PROC_ZOMBIE 并记录 exit_code；在关中断临界区内唤醒处于 WT_CHILD 的父进程，并把当前进程的子进程托付给 initproc（必要时唤醒 initproc）；最后 schedule() 让出 CPU，永不返回用户态。
 
-- `cpu_idle()`：作为 idleproc 的运行主体，循环检查 `current->need_resched`。存在调度需求时调用 `schedule()`；没有调度需求时执行 `wfi` 等待中断，避免无意义地持续占用 CPU。
-- `schedule()`：实现简单的 Round-Robin/FIFO 调度。函数在关闭中断的临界区内清除当前线程的 `need_resched`，根据 `current` 是否为 `idleproc` 决定链表的搜索起点，然后在 `proc_list` 中寻找下一个处于 `PROC_RUNNABLE` 状态的线程。
-- `proc_run()`：负责更新当前线程、增加目标线程的运行次数、把目标 PCB 的 `pgdir` 编码为 Sv39 `satp`、刷新 TLB，最后调用 `switch_to()` 完成上下文切换。
-- `switch_to()`：使用 RISC-V 64 位汇编保存旧线程的 `ra/sp/s0~s11`，并恢复目标线程的同一组寄存器。第一次切换到新线程时，恢复后的 `ra` 指向 `forkret`，从而接入功能模块二已经构造好的首次运行链路。
+        do_yield：把 current->need_resched 置 1，让系统调用返回路径上的 trap() 触发 schedule()，实现主动让出 CPU；不直接改变进程状态，保证进程仍然可运行。
 
-**调度选择规则：**
+        do_kill：查找目标进程；目标不存在或为 idleproc/initproc 时返回 -E_INVAL；否则置 PF_EXITING，若目标处于 PROC_SLEEPING 则 wakeup_proc，使其尽快进入退出路径。
 
-- `current == idleproc` 时，从 `proc_list` 链表头之后开始查找。
-- `current != idleproc` 时，从 `current->list_link` 的下一个节点开始查找，实现循环轮转。
-- 遍历时跳过链表头、空闲线程和所有非 `PROC_RUNNABLE` 节点。
-- 如果找不到其他可运行线程，则使用 `idleproc` 作为保底。
-- `idleproc` 不参与普通轮转候选，否则其他线程让出 CPU 后可能反复先切回 idleproc，而 idleproc 又没有新的调度触发器，导致其他就绪线程长期得不到执行。
+    需要特别处理的场景：
 
-**上下文切换关系：**
+        资源释放顺序：do_exit 必须在僵尸化之前完成 mm 清理；清理前先切回 boot 页表，避免释放页表后仍在旧页表上运行。
 
-- `proc_run()` 必须在调用 `switch_to()` 之前更新 `current`，因为 `forkret()` 通过 `current->tf` 取得目标线程的 trapframe。
-- `satp` 使用 Sv39 模式，页表根节点来自 `proc->pgdir`，不能把页表虚拟地址直接写入 `satp`。
-- `switch_to()` 只保存 callee-saved 寄存器；caller-saved 寄存器由 C 编译器和函数调用约定负责。
-- 首次运行链路为 `switch_to → forkret → forkrets → __trapret → kernel_thread_entry → fn(arg)`；已经运行过的线程再次被调度时，则从上次 `switch_to()` 的返回位置继续执行。
+        父进程唤醒：父进程在 do_wait 中可能处于 WT_CHILD 睡眠，do_exit 必须按 wait_state 精确唤醒，避免父进程永久睡眠。
 
-此外，`proc_init()` 中创建 initproc 时，应向 `kernel_thread()` 传入 `"Hello world!!"`，使 `init_main()` 输出课程评分要求的字符串。该修改只影响初始化参数，不改变 idleproc/initproc 的创建和登记流程。
+        托孤：当前进程若有子进程，必须挂到 initproc 的 cptr 链上，否则父进程退出后子进程无人回收。
+
+        idleproc/initproc 保护：idleproc 退出会使系统失去空闲线程；initproc 退出会破坏托孤与回收链，必须 panic 保护。
+
+    与其他模块的交互关系：
+
+        上游：sys_exit/sys_yield/sys_kill 从系统调用分发进入；current 提供当前进程。
+
+        下游：exit_mmap/put_pgdir/mm_destroy 回收地址空间；wakeup_proc/schedule 完成唤醒与调度；do_wait 完成僵尸回收。
 
 #### 最终提示词
 
-完整提示词见 `report/prompt.md` 的「功能模块三」，核心任务如下：
+完整提示词见 `report/prompt.md` 的「功能模块四」，核心任务如下：
 
 ````markdown
 [PROMPT]
-**任务**：修改 `kern/schedule/sched.c`、`kern/process/proc.c` 和 `kern/process/switch.S`，实现 `schedule()`、`proc_run()`、`cpu_idle()` 与 `switch_to()`，并修正 `proc_init()` 创建 initproc 时传入的启动参数。调度器负责从 `proc_list` 中选择下一个可运行线程，`proc_run()` 负责切换当前线程和 Sv39 页表，`switch_to()` 负责底层寄存器现场保存与恢复，`cpu_idle()` 负责空闲等待和触发调度。
+**任务**：修改 `kern/process/proc.c` 中的 `int do_exit(int error_code)`、`int do_yield(void)`、`int do_kill(int pid)`。实现用户态系统调用中进程退出、主动让出 CPU 和终止指定进程三类进程控制动作，并与 `do_wait`、调度器和资源回收逻辑形成进程生命周期闭环。
 
-**操作要求**：你必须在项目中修改实际文件，而不是仅展示代码。保留现有实现，只在文件中标有 `LAB4 function3 YOUR CODE` 的位置补全功能，并仅对 `kernel_thread(init_main, ...)` 的参数作必要修改。不得修改已经完成的物理内存管理、页表映射、Trap 入口、`do_fork()`、`copy_thread()` 和 `wakeup_proc()`；不得把本模块扩展为用户进程、系统调用、按需分页或进程退出回收机制。实现前必须依据工程中真实的 `struct proc_struct`、`struct context`、`proc_list`、`current`、`idleproc`、`PROC_RUNNABLE`、`SATP_MODE_SV39`、`RISCV_PGSHIFT`、`local_intr_save/restore`、`write_csr()`、`flush_tlb()` 和 `switch_to()` 等定义，不得臆造字段布局或 Sv39 编码。
+**操作要求**：必须先阅读工程实际代码，严格依据已有 `proc_struct`、`mm_struct`、`wait_state`、`PF_EXITING`、`PROC_ZOMBIE`、`WT_CHILD`、`WT_INTERRUPTED`、`schedule`、`wakeup_proc`、`exit_mmap`、`put_pgdir`、`mm_destroy`、`unhash_proc`、`remove_links`、`local_intr_save/local_intr_restore` 等真实定义实现。保留现有代码，只补全或完善上述函数及必要内部逻辑；不要删除既有逻辑，不要修改无关文件，不要修改上述函数签名。`do_exit` 不能让 `idleproc` 和 `initproc` 退出，必须保证在变成僵尸前完成必要资源处理，正确释放用户地址空间、标记僵尸态并通知父进程回收。`do_yield` 必须与 `need_resched`、当前进程状态和中断时机保持一致，使调度器尽快重新调度。`do_kill` 修改目标进程状态标志时需考虑目标是否正在等待以及是否需要立即唤醒。涉及进程状态转换时不得在临界区外留下半更新状态，并必须与 `do_wait` 的父子关系、等待状态和僵尸回收逻辑完全匹配。
 
-**输出要求**：直接进行文件操作。调度必须采用简单的 Round-Robin/FIFO 策略；普通轮转不得优先选中 idleproc，只有找不到其他可运行线程时才回退到 idleproc。`proc_run()` 必须在切换到目标线程前更新 `current`，切换页表后刷新 TLB。`switch_to()` 必须按 `ra/sp/s0~s11` 的顺序保存和恢复上下文，使首次运行的线程能够进入 `forkret`。完成后应保证工程能够通过 Makefile 编译链接，并通过 `make grade` 中的 PMM、进程创建和调度测试。
+**输出要求**：直接进行文件操作，以工程真实代码为准修改上述实际文件；不要引入无关功能；不得修改 `do_exit`、`do_yield`、`do_kill` 既有函数签名，不得破坏调度器和等待/唤醒机制。
 ````
 
 #### 实现迭代过程
 
-本模块的实现经历了 2 次编码迭代，过程如下：
+本模块的实现经历了 1 次编码迭代，过程如下：
 
 ---
 
 ##### 第一次迭代
 
-实现前先阅读了 `kern/schedule/sched.c`、`kern/process/proc.c`、`kern/process/proc.h`、`kern/process/switch.S`、`kern/trap/trapentry.S`、`kern/sync/sync.h`、`kern/mm/pmm.h` 和 `libs/riscv.h`，确认了以下事实：
+实现前先阅读了 `kern/process/proc.c`、`kern/process/proc.h`、`kern/schedule/sched.c`、`kern/mm/vmm.c`、`kern/mm/pmm.c`、`kern/sync/sync.h`、`libs/riscv.h`，确认了以下事实：
 
-- `proc_list` 保存所有 PCB，链表节点通过 `le2proc(le, list_link)` 转换回 `struct proc_struct`。
-- `current` 在 `proc_init()` 中被置为 `idleproc`，目标线程第一次运行时由 `forkret()` 使用 `current->tf`。
-- `struct context` 的字段依次为 `ra/sp/s0~s11`，RV64 下每个字段占 8 字节。
-- `kernel_thread()` 已经把新线程的 `context.ra` 设置为 `forkret`，把 `context.sp` 设置为新线程 trapframe 的地址。
-- `SATP_MODE_SV39` 为 8，`RISCV_PGSHIFT` 为 12；Sv39 `satp` 应包含模式字段和页表根节点的 PPN。
-- `local_intr_save/restore` 可以保存当前中断状态，并在临界区结束后恢复，适用于保护调度选择和上下文切换过程。
+- `struct proc_struct` 包含 `state/exit_code/wait_state/cptr/optr/yptr/parent/mm/pgdir/flags` 等字段；`PF_EXITING = 0x1`，`WT_CHILD = WT_INTERRUPTED | 0x1`，`PROC_ZOMBIE` 表示等待父进程回收。
+- `exit_mmap(mm)` 断言 `mm_count(mm) == 0`；`put_pgdir` 释放顶层页目录；`mm_destroy` 释放 vma 与 mm 本身。
+- `remove_links` 维护 `parent->cptr/optr/yptr` 与 `nr_process`；`unhash_proc` 从 PID 哈希表摘除。
+- `schedule()` 负责选择下一个可运行进程并切换 satp/context；do_exit 必须在其后不再返回。
+- 本工程 `satp` 切换需要 `write_csr(satp, ...)` + `flush_tlb()`，没有 x86 的 `lcr3`。
 
 据此实现：
 
-- `schedule()`：清除 `current->need_resched`，根据当前线程确定链表搜索起点，寻找下一个 `PROC_RUNNABLE` 线程，并在必要时调用 `proc_run()`。
-- `proc_run()`：在关闭中断的临界区中保存旧 `current`，更新 `current` 和 `runs`，写入 Sv39 `satp`，刷新 TLB，并调用 `switch_to(&prev->context, &proc->context)`。
-- `switch_to()`：将 `ra/sp/s0~s11` 保存到 `from`，再从 `to` 恢复这些寄存器，最后通过 `ret` 返回到目标线程的 `context.ra`。
-- `cpu_idle()`：使用不会返回的循环检查 `need_resched`，需要时调度，空闲时执行 `wfi`。
-- `proc_init()`：将 `kernel_thread(init_main, NULL, 0)` 修正为 `kernel_thread(init_main, "Hello world!!", 0)`。
-
-**第一轮结果：**
-
-- 完整工程能够编译、汇编并链接，原先缺少的 `cpu_idle`、`schedule`、`proc_run` 和 `switch_to` 符号均已解析。
-- 第一次运行 `make grade` 时，PMM 与进程创建测试通过，但调度测试因 idleproc 参与普通轮转而停滞。
-
----
-
-##### 第二次迭代
+- `do_exit()`：`current == idleproc` 或 `current == initproc` 时 panic 保护；`mm != NULL` 时先切回 boot 页表，`mm_count_dec` 为 0 则 `exit_mmap/put_pgdir/mm_destroy`，并清空 `current->mm/pgdir`；设置 `PROC_ZOMBIE` 与 `exit_code`；关中断临界区内唤醒 `WT_CHILD` 父进程、把子进程托付给 initproc，并唤醒 initproc（若有僵尸子进程）；最后 `schedule()`，返回则 panic。
+- `do_yield()`：`current->need_resched = 1; return 0;`。
+- `do_kill()`：`find_proc(pid)`；`NULL/idleproc/initproc` 返回 `-E_INVAL`；否则 `flags |= PF_EXITING`，`state == PROC_SLEEPING` 时 `wakeup_proc`，返回 0。
 
 **遇到的问题：**
 
-- 问题一：第一次实现完成后，PMM 和进程创建测试通过，但调度测试停在测试线程运行之前，串口持续输出时钟中断信息，`initproc` 没有完成输出。
-- 原因分析：测试创建两个线程后，从 initproc 的下一个链表节点开始轮转时先遇到处于 `PROC_RUNNABLE` 状态的 idleproc。第一次实现把 idleproc 当作普通候选切入；切入后 idleproc 的 `need_resched` 已经被清除，`cpu_idle()` 进入 `wfi`，没有新的调度触发器，其他测试线程因此无法继续运行。
-- 问题二：`proc_init()` 原本向 `kernel_thread(init_main, ...)` 传入 `NULL`，导致 `init_main()` 使用 `%s` 打印参数时输出 `"(null)"`，不满足评分脚本要求的 `To U: "Hello world!!".`。
+- 问题一：do_exit 若直接释放 mm 而不先切回内核页表，后续内核代码可能仍在即将被释放的页表上运行。
+- 原因分析：`put_pgdir` 会释放当前 satp 指向的顶层页目录；必须在释放前切到 `boot_pgdir_pa`。
+- 问题二：init_main 返回后 `kernel_thread_entry` 会调用 do_exit；若不对 initproc 做保护，会破坏 initproc 的托孤与回收职责。
+- 原因分析：initproc 是进程树的回收者，不能按普通进程销毁；应使用 panic 保护（工程既有保护逻辑）。
+- 问题三：do_kill 只设置 `PF_EXITING` 时，睡眠中的目标不会自行检查标志，可能永远睡眠。
+- 原因分析：需要根据目标状态决定是否 `wakeup_proc`。
 
 **问题解决策略：**
 
-- 针对问题一：调整 `schedule()` 的候选条件，普通轮转只选择非 idleproc 的 `PROC_RUNNABLE` 线程；只有遍历完整个链表仍未找到其他可运行线程时，才把 idleproc 作为保底。这样 idleproc 仍能承担空闲线程职责，但不会抢占普通就绪线程的执行机会。
-- 针对问题二：从 initproc 的真实创建路径修正参数，改为 `kernel_thread(init_main, "Hello world!!", 0)`，不通过修改 `init_main()` 或评分脚本规避问题。
-- 为保证切换链路正确：在调用 `switch_to()` 前先更新 `current`，确保 `forkret()` 使用目标线程的 trapframe；写入 Sv39 `satp` 后执行 TLB 刷新；`switch_to()` 严格按 `struct context` 的字段顺序保存和恢复寄存器。
+- 针对问题一：`mm != NULL` 时先写 `satp` 指向 `boot_pgdir_pa` 并 `flush_tlb()`，再 `mm_count_dec` 与清理，最后把 `current->pgdir` 复位为 `boot_pgdir_pa`。
+- 针对问题二：在 do_exit 开头对 idleproc/initproc 做 panic 保护，与提示词要求一致。
+- 针对问题三：目标 `PROC_SLEEPING` 时调用 `wakeup_proc`，使其从 `schedule()` 返回后检查 `PF_EXITING` 并进入 `do_exit(-E_KILLED)`。
+- 针对临界区：父进程唤醒、托孤循环都放在 `local_intr_save/local_intr_restore` 内，避免半更新状态。
 
 **最终结果：**
 
-- `kern/schedule/sched.c`、`kern/process/proc.c` 和 `kern/process/switch.S` 通过 Makefile 编译、汇编和链接。
-- `schedule()` 能从 idleproc 切换到 initproc，并在 initproc 创建的三个测试线程之间完成 Round-Robin 轮转。
-- `switch_to()` 能正确接入 `forkret → forkrets → __trapret → kernel_thread_entry → fn(arg)` 首次运行链路。
-- `make grade` 的三个测试项全部通过：
-
-```text
--check PMM:                                OK
--check Process Create:                     OK
--check Schedule:                           OK
-Total Score: 30/30
-```
+- `kern/process/proc.c` 编译通过，完整工程链接通过。
+- `do_exit` 与 `do_wait` 的 `WT_CHILD` 等待/唤醒、僵尸回收、`remove_links` 关系维护保持一致。
+- `do_kill` 对非法目标返回 `-E_INVAL`，对睡眠目标能立即唤醒，对运行中的目标通过 `PF_EXITING` 在下次 Trap 返回时退出。
+- 实际运行与评分结果见第五节。
 
 **关键改进点总结：**
 
-1. [将调度选择、页表切换和寄存器切换分层：`schedule()` 只选择线程，`proc_run()` 更新运行环境，`switch_to()` 只保存和恢复上下文。]
-2. [idleproc 只作为无其他可运行线程时的保底，避免普通 Round-Robin 被空闲线程打断。]
-3. [在切换前更新 `current`，保证首次进入 `forkret()` 时能够取得目标线程的 trapframe。]
-4. [使用真实 Sv39 `satp` 编码并在切换后刷新 TLB，保证地址空间切换后不使用旧翻译。]
-5. [只保存 callee-saved 寄存器，符合 RISC-V 调用约定和 uCore 的 `struct context` 设计。]
-6. [通过修正 initproc 的实际启动参数满足评分输出要求，而不是修改测试逻辑。]
+1. [释放 mm 前先切回 boot 页表，避免在已释放页表上继续执行。]
+2. [idleproc/initproc 使用 panic 保护，不进入普通僵尸销毁路径。]
+3. [托孤把自己所有子进程挂到 initproc，并在必要时唤醒 initproc。]
+4. [父进程按 `WT_CHILD` 精确唤醒，与 do_wait 的睡眠逻辑闭环。]
+5. [do_yield 只设置 need_resched，由 Trap 返回路径统一调度。]
+6. [do_kill 对睡眠目标立即唤醒，并保护不可终止进程。]
 
 ---
 
-### 扩展练习 Challenge
+### 分支任务：gdb 调试系统调用以及返回（选做）
 
-#### 1. `local_intr_save` / `local_intr_restore` 如何实现开关中断
+（待补充）
 
-这两个宏并不是简单地在临界区前无条件关闭中断、结束后无条件打开中断，而是先记录进入临界区前的中断使能状态，再在退出时恢复原状态。相关实现位于 `kern/sync/sync.h`：
-
-```c
-static inline bool __intr_save(void) {
-    if (read_csr(sstatus) & SSTATUS_SIE) {
-        intr_disable();
-        return 1;
-    }
-    return 0;
-}
-
-static inline void __intr_restore(bool flag) {
-    if (flag) {
-        intr_enable();
-    }
-}
-
-#define local_intr_save(x) \
-    do { x = __intr_save(); } while (0)
-#define local_intr_restore(x) __intr_restore(x);
-```
-
-`SSTATUS_SIE` 是 RISC-V 的 `sstatus` 寄存器中的 Supervisor Interrupt Enable 位。`intr_enable()` 使用 `set_csr(sstatus, SSTATUS_SIE)` 将该位置 1，允许可屏蔽的 S 态中断；`intr_disable()` 使用 `clear_csr(sstatus, SSTATUS_SIE)` 将该位清 0，阻止这些中断被处理。相关函数位于 `kern/driver/intr.c`。
-
-`local_intr_save(intr_flag)` 的执行过程如下：
-
-1. 读取 `sstatus.SIE`；
-2. 如果进入临界区前中断已开启，就清除 `SIE` 关闭中断，并把 `intr_flag` 置为 `true`；
-3. 如果进入临界区前中断本来就已关闭，则不改变 `SIE`，并把 `intr_flag` 置为 `false`。
-
-`local_intr_restore(intr_flag)` 只在 `intr_flag == true` 时重新设置 `SIE`。因此：
-
-- 如果调用者原本允许中断，临界区执行完后会恢复允许中断；
-- 如果调用者原本已经关闭中断，临界区结束后仍保持关闭；
-- 在嵌套临界区中，内层调用保存的是“已经关闭”的状态，退出内层时不会错误地提前打开中断，外层结束后才恢复最初状态。
-
-这里的 `intr_flag` 不是“当前是否需要中断”的全局标志，而是一次调用前后的状态快照。宏使用 `do { ... } while (0)` 形式，是为了保证作为一条语句使用时具有正确的作用域和语法行为。
-
-需要注意，清 `SIE` 只会屏蔽 S 态可屏蔽中断，并不会禁用异常。该方法只保护当前 hart，不能代替多处理器环境下的自旋锁或原子操作；在多 hart 同时修改共享数据结构时，还需要额外的锁和内存序保护。
-
-#### 2. 不同分页模式与 `get_pte()` 的结构
-
-##### 2.1 Sv32、Sv39 和 Sv48 的异同
-
-RISC-V 的 Sv32、Sv39 和 Sv48 都使用 4 KiB 基础页，因此页内偏移都是 12 位。它们的主要区别是虚拟地址宽度、页表级数和每一级 VPN 的位宽：
-
-| 模式 | 虚拟地址宽度 | 页表级数 | VPN 划分 | 页内偏移 | PTE 大小 | 物理地址宽度 |
-|---|---:|---:|---|---:|---:|---:|
-| Sv32 | 32 位 | 2 | 10 + 10 | 12 | 4 字节 | 34 位 |
-| Sv39 | 39 位 | 3 | 9 + 9 + 9 | 12 | 8 字节 | 56 位 |
-| Sv48 | 48 位 | 4 | 9 + 9 + 9 + 9 | 12 | 8 字节 | 56 位 |
-
-Sv32 使用两级页表。虚拟地址被拆成 `VPN[1] | VPN[0] | offset`，每一级索引占 10 位，因此 Sv32 页表页包含 1024 个 4 字节 PTE。
-
-Sv39 使用三级页表。虚拟地址被拆成 `VPN[2] | VPN[1] | VPN[0] | offset`，每一级索引占 9 位；Sv48 在此基础上再增加一个 9 位的 `VPN[3]`。Sv39 和 Sv48 的 PTE 都是 8 字节，因此每张 4 KiB 页表包含 512 个 PTE。Sv39 的有效虚拟地址还需要满足高位符号扩展约束，不能把所有 64 位数值都直接当作合法地址使用。
-
-一次地址翻译从 `satp` 中的页表根节点物理地址开始。对于 Sv39，可以把翻译过程概括为：
-
-```text
-root = satp.PPN << 12
-idx2 = (va >> 30) & 0x1ff
-pte2 = root[idx2]
-
-table1 = pte2.PPN << 12
-idx1 = (va >> 21) & 0x1ff
-pte1 = table1[idx1]
-
-table0 = pte1.PPN << 12
-idx0 = (va >> 12) & 0x1ff
-pte0 = table0[idx0]
-
-pa = (pte0.PPN << 12) | (va & 0xfff)
-```
-
-每一级首先检查 PTE 的 `V` 位。如果当前 PTE 不是叶子项，就继续读取它的 PPN 指向下一张页表；如果它已经是叶子项，就得到最终映射。Sv32、Sv39 和 Sv48 还可以在非最低级页表项中形成更大粒度的映射，但本实验的 `get_pte()` 按普通 4 KiB 页处理，会一直遍历到最后一级。
-
-##### 2.2 为什么 `get_pte()` 中有两段相似代码
-
-当前 `get_pte()` 接收的 `pgdir` 已经是 Sv39 根页表，因此函数还需要处理根节点下面的两级页表。两段相似代码分别处理 `PDX1(la)` 和 `PDX0(la)` 对应的中间页表：
-
-1. 检查当前 PTE 是否有效；
-2. 如果无效且 `create == 1`，分配一张新的页表页；
-3. 设置新页的引用计数并将其清零；
-4. 使用 `pte_create(page2ppn(page), PTE_U | PTE_V)` 把新页表挂到上一级；
-5. 根据 PTE 中的物理地址继续访问下一级页表。
-
-这两段代码之所以相似，是因为多级页表的每一级执行的是同一种操作：“取出 VPN 索引 → 检查 PTE → 必要时建立下一级页表 → 继续下降”。不同分页模式改变的是级数和索引位宽，不会改变逐级遍历的基本算法。
-
-- Sv32 只有两级，因此根节点下面只需要处理一级；
-- Sv39 有三层，根节点下面需要处理两级，所以当前实现出现两段结构相同的代码；
-- Sv48 有四层，如果仍采用展开写法，就需要再增加一段几乎相同的处理。
-
-两段代码的差别主要在于 VPN 索引和上一级页表的来源：第一段使用 `pgdir[PDX1(la)]`，第二段先从第一段得到的物理地址找到下一张页表，再访问 `PDX0(la)`；最后通过 `PTX(la)` 返回叶子 PTE。在 Sv39/Sv48 中每级都是 9 位索引，因此这种循环结构尤其明显。若写成通用循环，就可以使用“级号、VPN 索引和 PTE 地址”作为循环变量，而不必复制相同代码。
-
-##### 2.3 `get_pte()` 是否应拆分查找与分配
-
-当前把“查找页表项”和“在 `create == 1` 时分配页表页”合并在一个函数中，有以下优点：
-
-- 调用者只需要一个入口，`page_insert()` 和 `page_remove()` 不必重复实现多级遍历；
-- `create` 参数明确表达“只查找”或“允许创建”的语义；
-- 页表下降和中间页表初始化集中在一个函数中，能够保证建立路径的一致；
-- 代码规模较小，适合当前实验这种单线程、内核线程共享地址空间的场景。
-
-但这种设计也有明显缺点：
-
-- 函数同时承担查询和修改两种职责，调用者可能只想知道映射是否存在，却可能在无意中触发内存分配；
-- `NULL` 返回值既可能表示某一级页表不存在，也可能表示 `alloc_page()` 失败，错误原因不够明确；
-- 前半段已经创建高层页表、后半段分配失败时，函数可能留下已经挂入页表但未完成的中间页表；
-- 在并发或多处理器环境中，查找和修改混合会增加加锁范围和竞争复杂度；
-- 单独测试“地址翻译”和“页表创建”两条路径比较困难。
-
-因此，如果只以完成本实验为目标，当前合并写法足够使用，并且与工程已有接口及测试保持一致；但从可维护性和健壮性考虑，把功能拆开更合理。一种更清晰的接口是：
-
-- `walk_pte(pgdir, la)`：只遍历页表并返回 PTE，不存在时不分配；
-- `ensure_pte(pgdir, la)`：先调用查找接口，必要时分配并挂接缺失的页表页；
-- `get_pte(pgdir, la, create)`：作为兼容包装，根据 `create` 选择上述两种行为。
-
-拆分后可以明确区分“没有映射”和“内存不足”，也更容易在创建失败时回滚已分配的页表页。在当前单核实验中没有强制要求拆分，但这是更符合“查询与修改分离”原则的设计。
+---
 
 ## 五、测试与验证
 
@@ -649,50 +647,28 @@ pa = (pte0.PPN << 12) | (va & 0xfff)
 - 测试通过的结果（make grade），只有一个
 -->
 
-### 1. 阶段性验证（功能模块一、二）
+### 1. make qemu 运行截图
 
-使用 Lab4 Makefile 的原始编译参数，对已修改的文件进行单独编译：
+（待补充）
 
-```text
-kern/mm/default_pmm.c   COMPILE OK
-kern/mm/pmm.c           COMPILE OK
-kern/trap/trap.c        COMPILE OK
-kern/trap/trapentry.S   ASSEMBLE OK
-kern/process/proc.c     COMPILE OK
-```
+### 2. make grade 测试结果
 
-对当前工程做完整链接检查，剩余未定义符号仅有：
-
-```text
-undefined reference to `cpu_idle'
-```
-
-`page_insert`、`page_remove`、`proc_init` 等本报告已实现模块的符号均已解析；`cpu_idle` 属于功能模块三（调度）范围。
-
-
-### 2. make qemu 运行截图
-
-![alt text](image/image.png)
-
-![alt text](image/image-1.png)
-
-### 3. make grade 测试结果
-
-![alt text](image/image-2.png)
+（待补充）
 
 ---
-
-
 
 ## 六、实验总结与收获
 
 ### 对操作系统的理解
 
-本次实验把“进程/线程”这一抽象落实到了具体的数据结构与页表操作上。页表部分的关键不在于写出多少行代码，而在于理解“定位页表项 → 建立/撤销映射 → 维护引用计数 → 失效 TLB”这条链路的每个环节：`get_pte()` 负责定位与中间级页表分配，`page_insert()` 负责让虚拟地址真正指向物理页，引用计数决定物理页何时可以释放，TLB 失效保证硬件不会继续使用旧翻译。任何一个环节缺失，都会出现“页表看起来对、实际访问却错”的问题。
+本次实验把“用户进程”这一抽象落实到了从 `ecall` 到 `sret` 的完整切换链路上。系统调用部分的关键不在于写出多少个 `sys_*` 包装，而在于理解用户库与内核之间真实的寄存器约定：系统调用号在 `a0`、参数在 `a1..a5`、返回值写回 `a0`，以及 `sepc` 必须由软件前移。任何一个约定理解错，用户程序都无法正确获得内核服务。
 
-进程部分则把 PCB、内核栈、trapframe 和 context 串成了完整的生命周期：`alloc_proc()` 只负责干净地创建对象，`kernel_thread()` 负责构造“新线程第一次运行”的现场模板，`do_fork()` 负责把资源组织成可运行实体，`copy_thread()` 负责把首次运行链路接到 `forkret → __trapret → kernel_thread_entry`。idleproc 的“直接复用当前执行现场”和 initproc 的“通过 kernel_thread 复制模板”两种创建路径，也让我更清楚地理解了内核线程与普通 fork 的区别。
+第一个用户进程的启动阐释了“内核态如何第一次进入用户态”：`kernel_execve` 必须在 `load_icode` 建立好 mm、页表和用户 trapframe 后，借 `__trapret → RESTORE_ALL → sret` 这条异常返回路径完成特权级切换。与此同时，`RESTORE_ALL` 在返回用户态时会把 `sscratch` 重设为内核栈顶，否则下一次陷入会使用错误的栈。
+
+进程复制与退出的部分则把 PCB、内核栈、vma、页表、引用计数和进程树串成了完整生命周期：`do_fork` 负责“造出一个可调度的对象”，`copy_mm/dup_mmap/copy_range` 负责“给它一份独立的地址空间”，`do_exit` 负责“把自己能释放的释放、剩下的交给父进程”，`do_wait` 负责“最后收尾回收”。只有这些环节在临界区、状态位和引用计数上完全一致，才不会出现僵尸进程、孤儿进程或父进程永久睡眠。
 
 ### AI 协作开发的经验
 
-本次实验说明，向 AI 描述底层内核任务时，“以工程真实代码为准、不要臆造结构布局和接口”是最重要的约束。通过先阅读 `pmm.h`、`proc.h`、`trap.h`、`entry.S`、`switch.S`，再让 AI 按真实接口实现，才能得到可用结果。同时，AI 生成的代码仍需人工核对：例如 `page_ref_dec` 是否自动释放、`copy_thread` 的 `tf == NULL` 保护、idleproc 是否应挂入链表等细节，都需要结合工程实际和实验要求判断。
+本次实验再次说明，向 AI 描述底层内核任务时，“以工程真实代码为准、不要臆造结构布局和接口”是最重要的约束。提示词中出现的 `lcr3`、把 `dup_mmap`/`copy_range` 说成“修改已有函数”、以及只笼统说“设置 sstatus 特权级”，都需要在阅读真实代码后修正为 RISC-V 的 `satp` 写法、新增函数定义以及明确的 `SPP/SPIE/SIE` 位操作。
 
+同时，AI 生成的代码必须人工核对关键细节：`load_icode` 拷贝目标要用 `page2kva` 而不是用户虚拟地址；`RESTORE_ALL` 要在用户返回时重设 `sscratch`；`do_exit` 释放 mm 前要先切回 boot 页表；`do_kill` 要唤醒睡眠目标；`copy_range` 失败时要释放新页。只有把这些与工程实际和实验要求逐条对照，才能得到可编译、可运行且语义一致的结果。

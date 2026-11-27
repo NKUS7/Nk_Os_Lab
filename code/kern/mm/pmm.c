@@ -6,12 +6,12 @@
 #include <mmu.h>
 #include <pmm.h>
 #include <sbi.h>
+#include <dtb.h>
 #include <stdio.h>
 #include <string.h>
 #include <sync.h>
 #include <vmm.h>
 #include <riscv.h>
-#include <dtb.h>
 
 // virtual address of physical page array
 struct Page *pages;
@@ -92,18 +92,19 @@ size_t nr_free_pages(void)
  * array.  Every physical page is marked reserved first (this covers OpenSBI,
  * the kernel image and the descriptor array itself); the pages that remain
  * free after the array are then handed to the current pmm_manager. */
-static void page_init(void) {
+static void page_init(void)
+{
     extern char end[];
 
     // The kernel is linked at KERNBASE but loaded at the start of physical
-    // memory, so the virtual/physical offset is fixed:
-    // KERNBASE - KERN_BEGIN_PADDR == PHYSICAL_MEMORY_OFFSET.
+    // memory, so the virtual/physical offset is fixed.
     va_pa_offset = PHYSICAL_MEMORY_OFFSET;
 
     // physical memory range reported by the device tree
     uint64_t mem_base = get_memory_base();
     uint64_t mem_size = get_memory_size();
-    if (mem_base == 0 || mem_size == 0 || mem_base < DRAM_BASE) {
+    if (mem_base == 0 || mem_size == 0 || mem_base < DRAM_BASE)
+    {
         panic("page_init: invalid physical memory range from DTB");
     }
 
@@ -111,13 +112,13 @@ static void page_init(void) {
     // is rounded down so that only complete pages are managed.
     uintptr_t mem_end = ROUNDDOWN(mem_base + mem_size, PGSIZE);
     npage = PPN(mem_end);
-    if (npage <= nbase) {
+    if (npage <= nbase)
+    {
         panic("page_init: no physical memory to manage");
     }
 
     // The Page descriptor array is placed at the first page-aligned address
-    // after the kernel image.  Round-trip through PADDR to make sure the
-    // array really lives in the physical memory we are managing.
+    // after the kernel image.
     uintptr_t pages_va = ROUNDUP((uintptr_t)end, PGSIZE);
     uintptr_t pages_pa = PADDR(pages_va);
     pages = (struct Page *)(pages_pa + va_pa_offset);
@@ -125,7 +126,8 @@ static void page_init(void) {
     // Reserve all descriptors first: kernel text/data, OpenSBI and the
     // descriptor array itself can never be allocated by the pmm_manager.
     size_t nr_pages = npage - nbase;
-    for (size_t i = 0; i < nr_pages; i++) {
+    for (size_t i = 0; i < nr_pages; i++)
+    {
         pages[i].ref = 0;
         pages[i].flags = 0;
         pages[i].property = 0;
@@ -146,20 +148,18 @@ static void page_init(void) {
             (unsigned long)(pages_pa + nr_pages * sizeof(struct Page)),
             (unsigned long)nr_pages);
 
-    if (free_start < free_end) {
+    if (free_start < free_end)
+    {
         size_t n = (free_end - free_start) / PGSIZE;
         cprintf("Free memory:    0x%016lx - 0x%016lx (%lu pages)\n",
                 (unsigned long)free_start, (unsigned long)free_end,
                 (unsigned long)n);
         init_memmap(pa2page(free_start), n);
-    } else {
+    }
+    else
+    {
         cprintf("page_init: warning, no free pages available\n");
     }
-}
-
-static void enable_paging(void)
-{
-    write_csr(satp, 0x8000000000000000 | (boot_pgdir_pa >> RISCV_PGSHIFT));
 }
 
 // boot_map_segment - setup&enable the paging mechanism
@@ -219,6 +219,7 @@ void pmm_init(void)
     // use pmm->check to verify the correctness of the alloc/free function in a
     // pmm
     check_alloc_page();
+
     // create boot_pgdir, an initial page directory(Page Directory Table, PDT)
     extern char boot_page_table_sv39[];
     boot_pgdir_va = (pte_t *)boot_page_table_sv39;
@@ -257,7 +258,8 @@ pte_t *get_pte(pde_t *pgdir, uintptr_t la, bool create)
         memset(KADDR(pa), 0, PGSIZE);
         *pdep1 = pte_create(page2ppn(page), PTE_U | PTE_V);
     }
-    pde_t *pdep0 = &((pte_t *)KADDR(PDE_ADDR(*pdep1)))[PDX0(la)];
+
+    pde_t *pdep0 = &((pde_t *)KADDR(PDE_ADDR(*pdep1)))[PDX0(la)];
     if (!(*pdep0 & PTE_V))
     {
         struct Page *page;
@@ -288,15 +290,16 @@ struct Page *get_page(pde_t *pgdir, uintptr_t la, pte_t **ptep_store)
     return NULL;
 }
 
-//LAB4 function1 2412806
-// page_remove_pte - free a page table entry and release the referenced page
-static inline void
-page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
+// page_remove_pte - free an Page sturct which is related linear address la
+//                - and clean(invalidate) pte which is related linear address la
+// note: PT is changed, so the TLB need to be invalidate
+static inline void page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
 {
     if (*ptep & PTE_V)
     {
         struct Page *page = pte2page(*ptep);
-        if (page_ref_dec(page) == 0)
+        page_ref_dec(page);
+        if (page_ref(page) == 0)
         {
             free_page(page);
         }
@@ -305,7 +308,139 @@ page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
     }
 }
 
-// page_remove - remove the map at linear address la (idempotent)
+void unmap_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    do
+    {
+        pte_t *ptep = get_pte(pgdir, start, 0);
+        if (ptep == NULL)
+        {
+            start = ROUNDDOWN(start + PTSIZE, PTSIZE);
+            continue;
+        }
+        if (*ptep != 0)
+        {
+            page_remove_pte(pgdir, start, ptep);
+        }
+        start += PGSIZE;
+    } while (start != 0 && start < end);
+}
+
+void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    uintptr_t d1start, d0start;
+    int free_pt, free_pd0;
+    pde_t *pd0, *pt, pde1, pde0;
+    d1start = ROUNDDOWN(start, PDSIZE);
+    d0start = ROUNDDOWN(start, PTSIZE);
+    do
+    {
+        // level 1 page directory entry
+        pde1 = pgdir[PDX1(d1start)];
+        // if there is a valid entry, get into level 0
+        // and try to free all page tables pointed to by
+        // all valid entries in level 0 page directory,
+        // then try to free this level 0 page directory
+        // and update level 1 entry
+        if (pde1 & PTE_V)
+        {
+            pd0 = page2kva(pde2page(pde1));
+            // try to free all page tables
+            free_pd0 = 1;
+            do
+            {
+                pde0 = pd0[PDX0(d0start)];
+                if (pde0 & PTE_V)
+                {
+                    pt = page2kva(pde2page(pde0));
+                    // try to free page table
+                    free_pt = 1;
+                    for (int i = 0; i < NPTEENTRY; i++)
+                        if (pt[i] & PTE_V)
+                        {
+                            free_pt = 0;
+                            break;
+                        }
+                    // free it only when all entry are already invalid
+                    if (free_pt)
+                    {
+                        free_page(pde2page(pde0));
+                        pd0[PDX0(d0start)] = 0;
+                    }
+                }
+                else
+                    free_pd0 = 0;
+                d0start += PTSIZE;
+            } while (d0start != 0 && d0start < d1start + PDSIZE && d0start < end);
+            // free level 0 page directory only when all pde0s in it are already invalid
+            if (free_pd0)
+            {
+                free_page(pde2page(pde1));
+                pgdir[PDX1(d1start)] = 0;
+            }
+        }
+        d1start += PDSIZE;
+        d0start = d1start;
+    } while (d1start != 0 && d1start < end);
+}
+
+
+//lab5 function3 2412806
+// copy_range - 将 from 页表中 [start, end) 的映射复制到 to 页表，
+//              为每个用户页分配新的物理页并拷贝内容（fork 时使用）
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    // lab5 尚未引入写时复制，share 暂时不改变复制策略，始终复制物理页。
+    (void)share;
+
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    do
+    {
+        pte_t *ptep = get_pte(from, start, 0), *nptep;
+        if (ptep == NULL)
+        {
+            // 源页表项所在的二级页表不存在，整段跳过
+            start = ROUNDDOWN(start + PTSIZE, PTSIZE);
+            continue;
+        }
+        if (*ptep & PTE_V)
+        {
+            // 确保目标页表存在，失败则按错误路径返回
+            if ((nptep = get_pte(to, start, 1)) == NULL)
+            {
+                return -E_NO_MEM;
+            }
+            uint32_t perm = (*ptep & PTE_USER);
+            struct Page *page = pte2page(*ptep);
+            struct Page *npage = alloc_page();
+            if (npage == NULL)
+            {
+                return -E_NO_MEM;
+            }
+            uintptr_t src_kvaddr = (uintptr_t)page2kva(page);
+            uintptr_t dst_kvaddr = (uintptr_t)page2kva(npage);
+            memcpy((void *)dst_kvaddr, (void *)src_kvaddr, PGSIZE);
+            if (page_insert(to, npage, start, perm) != 0)
+            {
+                free_page(npage);
+                return -E_NO_MEM;
+            }
+        }
+        start += PGSIZE;
+    } while (start != 0 && start < end);
+    return 0;
+}
+
+//lab4 请补充你在lab4中的代码
+// page_remove - 撤销线性地址 la 的映射（幂等）
 void page_remove(pde_t *pgdir, uintptr_t la)
 {
     pte_t *ptep = get_pte(pgdir, la, 0);
@@ -315,7 +450,7 @@ void page_remove(pde_t *pgdir, uintptr_t la)
     }
 }
 
-// page_insert - build the map of physical page "page" at linear address la
+// page_insert - 在 la 处建立 page 的映射，并维护引用计数与 TLB
 int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
 {
     pte_t *ptep = get_pte(pgdir, la, 1);
@@ -330,12 +465,12 @@ int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
         struct Page *old_page = pte2page(*ptep);
         if (old_page == page)
         {
-            // already mapped to the same page: only permissions change
+            // 同一物理页：抵消刚才的加一，只更新权限位
             page_ref_dec(page);
         }
         else
         {
-            // drop the old mapping; this releases the old page if needed
+            // 不同物理页：撤销旧映射（递减旧页引用并在必要时释放）
             page_remove_pte(pgdir, la, ptep);
         }
     }
@@ -345,19 +480,36 @@ int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
     return 0;
 }
 
-
-
-
-
-
-
 // invalidate a TLB entry, but only if the page tables being
 // edited are the ones currently in use by the processor.
 void tlb_invalidate(pde_t *pgdir, uintptr_t la)
 {
-    // flush_tlb();
-    // The flush_tlb flush the entire TLB, is there any better way?
     asm volatile("sfence.vma %0" : : "r"(la));
+}
+
+// pgdir_alloc_page - call alloc_page & page_insert functions to
+//                  - allocate a page size memory & setup an addr map
+//                  - pa<->la with linear address la and the PDT pgdir
+struct Page *pgdir_alloc_page(pde_t *pgdir, uintptr_t la, uint32_t perm)
+{
+    struct Page *page = alloc_page();
+    if (page != NULL)
+    {
+        if (page_insert(pgdir, page, la, perm) != 0)
+        {
+            free_page(page);
+            return NULL;
+        }
+        // swap_map_swappable(check_mm_struct, la, page, 0);
+        page->pra_vaddr = la;
+        assert(page_ref(page) == 1);
+        // cprintf("get No. %d  page: pra_vaddr %x, pra_link.prev %x,
+        // pra_link_next %x in pgdir_alloc_page\n", (page-pages),
+        // page->pra_vaddr,page->pra_page_link.prev,
+        // page->pra_page_link.next);
+    }
+
+    return page;
 }
 
 static void check_alloc_page(void)
@@ -524,4 +676,50 @@ static int get_pgtable_items(size_t left, size_t right, size_t start,
         return perm;
     }
     return 0;
+}
+
+// print_pgdir - print the PDT&PT
+void print_pgdir(void)
+{
+    cprintf("-------------------- BEGIN --------------------\n");
+    pde_t *pgdir = boot_pgdir_va;
+
+    for (int i = 0; i < NPDEENTRY; i++)
+    {
+        pde_t pde = pgdir[i];
+        if (!(pde & PTE_V))
+        {
+            continue;
+        }
+
+        uintptr_t va_base = (uintptr_t)i << PDX1SHIFT;
+        if (pde & (PTE_R | PTE_W | PTE_X))
+        {
+            // 一级页表中的大页（1GB）叶子项
+            cprintf("  %08lx-%08lx -> %08lx %c%c%c%c\n",
+                    (unsigned long)va_base,
+                    (unsigned long)(va_base + PDSIZE),
+                    (unsigned long)PDE_ADDR(pde),
+                    (pde & PTE_U) ? 'u' : '-', (pde & PTE_R) ? 'r' : '-',
+                    (pde & PTE_W) ? 'w' : '-', (pde & PTE_X) ? 'x' : '-');
+            continue;
+        }
+
+        pte_t *pt = (pte_t *)KADDR(PDE_ADDR(pde));
+        for (int j = 0; j < NPTEENTRY; j++)
+        {
+            pte_t pte = pt[j];
+            if (!(pte & PTE_V))
+            {
+                continue;
+            }
+            uintptr_t va = va_base | ((uintptr_t)j << PTXSHIFT);
+            cprintf("  %08lx-%08lx -> %08lx %c%c%c%c\n",
+                    (unsigned long)va, (unsigned long)(va + PGSIZE),
+                    (unsigned long)PTE_ADDR(pte),
+                    (pte & PTE_U) ? 'u' : '-', (pte & PTE_R) ? 'r' : '-',
+                    (pte & PTE_W) ? 'w' : '-', (pte & PTE_X) ? 'x' : '-');
+        }
+    }
+    cprintf("--------------------- END ---------------------\n");
 }

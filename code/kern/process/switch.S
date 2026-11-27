@@ -1,9 +1,11 @@
 #include <riscv.h>
 
+//lab4 请补充你在lab4中的代码
     .text
     .globl switch_to
     .type switch_to, @function
 switch_to:
+    # 按 struct context 的字段顺序保存 ra/sp/s0~s11
     STORE ra,  0 * REGBYTES(a0)
     STORE sp,  1 * REGBYTES(a0)
     STORE s0,  2 * REGBYTES(a0)
@@ -19,6 +21,7 @@ switch_to:
     STORE s10, 12 * REGBYTES(a0)
     STORE s11, 13 * REGBYTES(a0)
 
+    # 从目标 context 恢复同一组寄存器
     LOAD ra,  0 * REGBYTES(a1)
     LOAD sp,  1 * REGBYTES(a1)
     LOAD s0,  2 * REGBYTES(a1)
