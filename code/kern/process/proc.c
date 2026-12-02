@@ -456,6 +456,7 @@ bad_fork_cleanup_proc:
 }
 
 //lab5 function4 YOUR CODE
+//2410796 艾思奇
 // do_exit - 终止当前进程：释放地址空间、进入 ZOMBIE、唤醒父进程并调度
 int do_exit(int error_code)
 {
@@ -503,7 +504,7 @@ int do_exit(int error_code)
         while (current->cptr != NULL)
         {
             proc = current->cptr;
-            proc->cptr = proc->optr;
+            current->cptr = proc->optr;
 
             proc->yptr = NULL;
             if ((proc->optr = initproc->cptr) != NULL)
