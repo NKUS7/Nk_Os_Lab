@@ -202,7 +202,7 @@ out:
     return ret;
 }
 
-//lab5 function3 2412806
+//lab5  请补充你在lab5中的代码
 // 缺页异常计数与检查用的 mm（与 vmm.h 中的声明对应）
 volatile unsigned int pgfault_num = 0;
 struct mm_struct *check_mm_struct = NULL;

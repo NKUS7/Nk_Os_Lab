@@ -296,15 +296,17 @@ struct Page *get_page(pde_t *pgdir, uintptr_t la, pte_t **ptep_store)
 static inline void page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
 {
     if (*ptep & PTE_V)
-    {
-        struct Page *page = pte2page(*ptep);
-        page_ref_dec(page);
-        if (page_ref(page) == 0)
-        {
+    { //(1) check if this page table entry is
+        struct Page *page =
+            pte2page(*ptep); //(2) find corresponding page to pte
+        page_ref_dec(page);  //(3) decrease page reference
+        if (page_ref(page) ==
+            0)
+        { //(4) and free this page when page reference reachs 0
             free_page(page);
         }
-        *ptep = 0;
-        tlb_invalidate(pgdir, la);
+        *ptep = 0;                 //(5) clear second page table entry
+        tlb_invalidate(pgdir, la); //(6) flush tlb
     }
 }
 
@@ -390,8 +392,48 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
     } while (d1start != 0 && d1start < end);
 }
 
+//lab4 请补充你在lab4中的代码
+// page_remove - 撤销线性地址 la 的映射（幂等）
+void page_remove(pde_t *pgdir, uintptr_t la)
+{
+    pte_t *ptep = get_pte(pgdir, la, 0);
+    if (ptep != NULL)
+    {
+        page_remove_pte(pgdir, la, ptep);
+    }
+}
 
-//lab5 function3 2412806
+// page_insert - 在 la 处建立 page 的映射，并维护引用计数与 TLB
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
+{
+    pte_t *ptep = get_pte(pgdir, la, 1);
+    if (ptep == NULL)
+    {
+        return -E_NO_MEM;
+    }
+
+    page_ref_inc(page);
+    if (*ptep & PTE_V)
+    {
+        struct Page *old_page = pte2page(*ptep);
+        if (old_page == page)
+        {
+            // 同一物理页：抵消刚才的加一，只更新权限位
+            page_ref_dec(page);
+        }
+        else
+        {
+            // 不同物理页：撤销旧映射（递减旧页引用并在必要时释放）
+            page_remove_pte(pgdir, la, ptep);
+        }
+    }
+
+    *ptep = pte_create(page2ppn(page), PTE_V | perm);
+    tlb_invalidate(pgdir, la);
+    return 0;
+}
+
+//lab5 请补充你在lab5中的代码
 // copy_range - 将 from 页表中 [start, end) 的映射复制到 to 页表，
 //              为每个用户页分配新的物理页并拷贝内容（fork 时使用）
 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
@@ -439,46 +481,7 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
     return 0;
 }
 
-//lab4 请补充你在lab4中的代码
-// page_remove - 撤销线性地址 la 的映射（幂等）
-void page_remove(pde_t *pgdir, uintptr_t la)
-{
-    pte_t *ptep = get_pte(pgdir, la, 0);
-    if (ptep != NULL)
-    {
-        page_remove_pte(pgdir, la, ptep);
-    }
-}
 
-// page_insert - 在 la 处建立 page 的映射，并维护引用计数与 TLB
-int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
-{
-    pte_t *ptep = get_pte(pgdir, la, 1);
-    if (ptep == NULL)
-    {
-        return -E_NO_MEM;
-    }
-
-    page_ref_inc(page);
-    if (*ptep & PTE_V)
-    {
-        struct Page *old_page = pte2page(*ptep);
-        if (old_page == page)
-        {
-            // 同一物理页：抵消刚才的加一，只更新权限位
-            page_ref_dec(page);
-        }
-        else
-        {
-            // 不同物理页：撤销旧映射（递减旧页引用并在必要时释放）
-            page_remove_pte(pgdir, la, ptep);
-        }
-    }
-
-    *ptep = pte_create(page2ppn(page), PTE_V | perm);
-    tlb_invalidate(pgdir, la);
-    return 0;
-}
 
 // invalidate a TLB entry, but only if the page tables being
 // edited are the ones currently in use by the processor.

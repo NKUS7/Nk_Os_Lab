@@ -1,212 +1,642 @@
-## 功能模块一：异常入口与系统调用分发
+### 功能模块一
+## 任务一
 
-```text
-[PROMPT]
-**任务**：修改 `kern/trap/trap.c` 中的 `void exception_handler(struct trapframe *tf)`，以及 `kern/syscall/syscall.c` 中的 `void syscall(void)`、`static int sys_exit(uint64_t arg[])`、`static int sys_fork(uint64_t arg[])`、`static int sys_wait(uint64_t arg[])`、`static int sys_exec(uint64_t arg[])`、`static int sys_yield(uint64_t arg[])`、`static int sys_kill(uint64_t arg[])`、`static int sys_getpid(uint64_t arg[])`、`static int sys_putc(uint64_t arg[])`、`static int sys_pgdir(uint64_t arg[])`。实现用户态通过 `ecall` 发起系统调用后，经异常入口识别、系统调用分发、内核语义落地，最终把返回值写回用户态 trapframe 的完整闭环。
+# [PROMPT]
 
-**操作要求**：必须先阅读工程实际代码，严格依据 `struct trapframe`、`current->tf`、`libs/unistd.h`、`user/libs/syscall.c` 中真实系统调用号、参数寄存器约定和返回寄存器约定进行实现。保留文件中现有逻辑，只补全或完善上述函数及必要内部辅助逻辑；不要删除既有逻辑，不要修改无关文件。`exception_handler` 只重点处理 `CAUSE_USER_ECALL` 这一类情况，识别到用户态系统调用后必须按实际字段将 `epc/sepc` 前移，避免返回后重复执行同一条 `ecall`。`syscall()` 从当前进程 trapframe 取出系统调用号和参数并分发，系统调用号通常由 `a0` 保存、参数由 `a1` 到 `a5` 保存，但必须以工程真实封装为准。分发表必须保证边界正确，未实现或非法编号不得当作有效请求处理。涉及用户指针的参数不得直接信任，必须结合 `user_mem_check` 和当前进程地址空间做合法性判断。所有返回值必须写回用户可见的返回寄存器，具体字段以实际 trapframe 定义为准，不得硬编码臆造。
+**任务**：修改文件 `kern/process/proc.c`，实现或完善 `alloc_proc()` 函数中 Lab 6 对进程控制块调度相关字段的初始化。
 
-**输出要求**：直接进行文件操作，以工程真实代码为准修改上述实际文件；不要引入无关功能；不要修改 `struct trapframe`、用户态系统调用封装和既有函数签名。
+`alloc_proc()` 负责分配并初始化一个新的进程控制块。Lab 6 在原有 `struct proc_struct` 的基础上增加了运行队列、时间片以及 Stride 调度相关字段，因此需要在保留前序实验初始化逻辑的基础上，补充这些调度字段的初始化，使新建进程在进入调度框架之前具有确定且合法的初始状态。
 
-[RELY]
-- `kern/trap/trap.c` 中已有 `exception_handler` 骨架、异常原因宏、`print_trapframe` 等可用接口。
-- `kern/syscall/syscall.c` 中已有 `syscall()` 和各 `sys_*` 骨架。
-- `current` 和 `current->tf` 提供当前进程及其 trapframe。
-- `trapframe`、`pushregs`、`sstatus`、`sepc`、`scause` 等结构和寄存器状态用于异常处理。
-- `do_exit`、`do_fork`、`do_wait`、`do_execve`、`do_yield`、`do_kill` 是系统调用落到进程管理层的入口。
-- `cputchar` 负责字符输出；`user_mem_check` 用于检查用户参数；`libs/unistd.h` 和 `user/libs/syscall.c` 决定调用链入口形式。
-- 系统调用编号和参数位置必须与用户态封装保持一致。
+**操作要求**：你必须在项目中修改实际文件 `kern/process/proc.c`，保留文件中的现有代码，只在标有 `//lab6 function1-1 YOUR CODE update alloc_proc` 的位置完成 Lab 6 更新。不要删除或改写前序实验已经完成的其他进程控制块字段初始化，不要修改无关文件，不要修改其他函数。
 
-[GUARANTEE]
-必须实现或完善：
-```c
-void exception_handler(struct trapframe *tf);
-void syscall(void);
-static int sys_exit(uint64_t arg[]);
-static int sys_fork(uint64_t arg[]);
-static int sys_wait(uint64_t arg[]);
-static int sys_exec(uint64_t arg[]);
-static int sys_yield(uint64_t arg[]);
-static int sys_kill(uint64_t arg[]);
-static int sys_getpid(uint64_t arg[]);
-static int sys_putc(uint64_t arg[]);
-static int sys_pgdir(uint64_t arg[]);
-```
-可以添加内部辅助函数、局部变量、注释和与现有系统调用号一致的 `case` 分支；不得修改上述函数签名，不得修改 `struct trapframe`，不得破坏 trap 返回路径，不得引入与系统调用链路无关的功能。
+必须先阅读并严格依据项目中实际的 `struct proc_struct` 定义、`alloc_proc()` 现有实现、运行队列及链表和斜堆节点的初始化接口，以及 Lab 6 调度器相关代码进行实现。不得自行假设字段类型、数据结构布局、初始化函数名称或调度参数的初始值。
 
-[SPECIFICATION]
-## exception_handler
-**Pre-Condition**：trapframe 已由汇编入口建立；`tf` 指向当前 Trap frame；`scause` 等字段可读。
-**Post-Condition**：当原因为 `CAUSE_USER_ECALL` 时，正确前移 `epc/sepc`，调用 `syscall()` 完成系统调用；非目标异常按工程既有方式处理或保留既有逻辑。
-**Case 1**：用户态 `ecall`：识别原因、前移 epc、进入系统调用分发。
-**Case 2**：非用户态系统调用：不得误当系统调用处理，不得破坏既有异常处理逻辑。
-
-## syscall
-**Pre-Condition**：`current->tf` 有效；用户态已按约定把系统调用号和参数放入 trapframe。
-**Post-Condition**：从真实 trapframe 字段取号与参数，按边界正确分发到对应 `sys_*`；将返回值写入用户可见返回寄存器；非法编号有明确处理。
-**Case 1**：合法编号：调用对应 `sys_*` 并写回结果。
-**Case 2**：非法或未实现编号：不得越界分发，不得返回未定义语义。
-
-## sys_*
-**Pre-Condition**：`arg[]` 中参数由 `syscall()` 按真实约定准备；涉及用户指针时需可检查。
-**Post-Condition**：`sys_exit` 转入 `do_exit`；`sys_fork` 转入 `do_fork` 并返回子进程 PID 语义；`sys_wait` 转入 `do_wait` 并正确处理用户状态码指针；`sys_exec` 校验用户参数后转入 `do_execve`；`sys_yield` 转入 `do_yield`；`sys_kill` 转入 `do_kill`；`sys_getpid` 返回当前 PID；`sys_putc` 经 `cputchar` 输出；`sys_pgdir` 按工程既有方式输出页表信息。所有返回值均按统一路径回到用户态。
-```
-
-## 功能模块二：创建加载第一个用户进程
-
-```text
-[PROMPT]
-**任务**：修改 `kern/process/proc.c` 中的 `static int init_main(void *arg)`、`static struct proc_struct *alloc_proc(void)`、`int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)`、`int do_wait(int pid, int *code_store)`、`static int user_main(void *arg)`、`static int kernel_execve(const char *name, unsigned char *binary, size_t size)`、`int do_execve(const char *name, size_t len, unsigned char *binary, size_t size)`、`static int load_icode(unsigned char *binary, size_t size)`。实现从内核线程启动过渡到第一个用户程序真正执行，并保证用户程序退出后父进程可等待回收的完整启动链。
-
-**操作要求**：必须先阅读工程实际代码，严格依据已有 `proc_struct`、`mm_struct`、`vma_struct`、`trapframe`、ELF 结构、`KERNEL_EXECVE`/`KERNEL_EXECVE2` 宏、`KSTACKSIZE`、`USTACKTOP`、`USTACKSIZE`、`SSTATUS_SPP`、`SSTATUS_SPIE`、`PTE_U` 等真实定义实现。保留现有代码，只补全或完善上述函数及必要内部逻辑；不要删除既有逻辑，不要修改无关文件，不要修改既有函数签名和 `struct trapframe` 布局。`kernel_execve` 不能只调用 `do_execve`，必须搭出从内核态回到用户态所需的执行上下文并进入 trap 返回路径。`load_icode` 必须正确解析 ELF、建立虚拟内存布局、装入代码段和数据段、创建用户栈，并把用户入口、用户栈指针和 `sstatus` 特权级信息设置到实际 trapframe 字段中。`do_execve` 替换当前进程映像时必须先处理旧 `mm` 回收，再装载新程序。`do_wait` 必须保证父子关系、僵尸态回收和睡眠唤醒逻辑一致。
-
-**输出要求**：直接进行文件操作，以工程真实代码为准修改实际文件；不要引入无关功能；不得修改 `do_execve`、`kernel_thread`、`do_wait` 等既有函数签名，不得臆造 trapframe 字段偏移。
+实现方式不限定为某一种固定代码形式，但必须保证新增调度字段初始化完整、正确，并与项目现有的调度框架保持一致。
 
 [RELY]
-- `proc_init` 建立 `idleproc`，由它创建 `init_main` 所在内核线程。
-- `init_main` 创建 `user_main` 并通过 `do_wait` 等待后续用户进程退出。
-- `user_main` 通过嵌入镜像中的用户程序二进制符号调用 `kernel_execve`。
-- `kernel_execve` 负责搭出回用户态所需执行上下文；`do_execve` 负责回收旧地址空间并触发新程序加载；`load_icode` 负责 ELF 解析、地址空间建立、用户栈和 trapframe 设置。
-- 可借助：`proc_struct`、`mm_struct`、`vma_struct`、`trapframe`、`elfhdr`、`proghdr`、`mm_map`、`dup_mmap`、`exit_mmap`、`page_insert`、`pgdir_alloc_page`、`lcr3/lsatp`、`user_mem_check`、`set_proc_name`、`wakeup_proc`、`schedule` 等。
-- `KSTACKSIZE`、`USTACKTOP`、`USTACKSIZE`、`SSTATUS_SPP`、`SSTATUS_SPIE`、`PTE_U`、`PTE_R/W/X/V` 等常量决定用户栈、权限位和 trapframe 最终形态。
 
-[GUARANTEE]
-必须实现或完善：
 ```c
-static int init_main(void *arg);
+// 1. 需要修改的函数
+
 static struct proc_struct *alloc_proc(void);
-int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags);
-int do_wait(int pid, int *code_store);
-static int user_main(void *arg);
-static int kernel_execve(const char *name, unsigned char *binary, size_t size);
-int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
-static int load_icode(unsigned char *binary, size_t size);
+// 所在文件：kern/process/proc.c
+
+// 2. 修改位置
+
+//lab6 function1-1 YOUR CODE update alloc_proc
+
+// 3. 需要初始化的 Lab 6 调度字段
+
+rq              // 运行队列相关字段
+run_link        // 进程运行队列链表节点
+time_slice      // 进程剩余时间片
+lab6_run_pool   // Stride 调度使用的斜堆节点
+lab6_stride     // Stride 调度相关参数
+lab6_priority   // Stride 调度优先级
 ```
-可以添加内部辅助标签、局部变量和注释；不得修改上述函数签名，不得修改 `struct trapframe` 和既有启动链无关接口，不得引入与“内核线程到第一个用户进程”无关的功能。
-
-[SPECIFICATION]
-## alloc_proc / kernel_thread
-**Pre-Condition**：进程管理全局结构已初始化或可初始化；内核栈和进程控制块可分配。
-**Post-Condition**：`alloc_proc` 正确初始化 `proc_struct` 必要字段；`kernel_thread` 创建内核线程并准备好可调度上下文。
-**Case 1**：普通内核线程创建：返回有效进程/线程语义。
-**Case 2**：资源分配失败：按工程既有方式处理，不得留下半初始化进程。
-
-## init_main / user_main
-**Pre-Condition**：`init_main` 作为启动控制线程运行；`user_main` 可被创建。
-**Post-Condition**：`init_main` 创建 `user_main` 并通过 `do_wait` 收束启动流程；`user_main` 选择嵌入用户二进制并调用 `kernel_execve`，完成从内核线程到用户进程的过渡。
-**Case 1**：用户程序成功装载：进入用户态执行。
-**Case 2**：等待或创建失败：不得破坏启动控制点，按既有逻辑处理。
-
-## kernel_execve / do_execve / load_icode
-**Pre-Condition**：`kernel_execve` 收到程序名和二进制；`do_execve` 可替换当前进程映像；`load_icode` 可解析 ELF。
-**Post-Condition**：`kernel_execve` 完成 `do_execve` 后进入 trap 返回路径，使 CPU 从用户入口执行；`do_execve` 先回收旧 `mm` 再加载新程序；`load_icode` 正确建立新虚拟内存布局、装入段、创建用户栈，并在真实 trapframe 字段中设置用户入口、用户栈指针和 `sstatus` 特权级信息。
-**Case 1**：合法 ELF：完成装载并可 `sret` 到用户态。
-**Case 2**：ELF 或映射失败：按工程既有错误路径处理，不得留下不可调度或半替换状态。
-
-## do_wait
-**Pre-Condition**：当前进程可作为父进程等待子进程；`pid` 和 `code_store` 按工程约定传入。
-**Post-Condition**：正确等待目标子进程，处理僵尸态回收、父子关系和睡眠唤醒；用户状态码指针按需校验并写回。
-**Case 1**：有可回收子进程：完成回收并返回正确语义。
-**Case 2**：无目标子进程或需睡眠：与调度和唤醒逻辑一致，不得造成永久睡眠或僵尸无人回收。
-```
-
-## 功能模块三：复制用户进程
-
-```text
-[PROMPT]
-**任务**：修改 `kern/process/proc.c` 中的 `int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)`、`static int copy_mm(uint32_t clone_flags, struct proc_struct *proc)`，修改 `kern/mm/vmm.c` 中的 `int dup_mmap(struct mm_struct *to, struct mm_struct *from)`，修改 `kern/mm/pmm.c` 中的 `int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)`。实现父进程执行环境复制成子进程的完整链路：创建子进程控制块、内核栈、trapframe 和用户地址空间映像，使子进程可被调度并具有标准 `fork` 语义。
-
-**操作要求**：必须先阅读工程实际代码，严格依据已有 `proc_struct`、`mm_struct`、`vma_struct`、`trapframe`、页表操作和锁接口实现。保留现有代码，只补全或完善上述函数及必要内部逻辑；不要删除既有逻辑，不要修改无关文件，不要修改上述函数签名。`do_fork` 不能只做页表复制，还必须保证 trapframe、内核栈、进程关系、PID、哈希表和可调度状态正确建立。`copy_mm` 要区分普通 `fork` 复制地址空间与内核线程/共享地址空间特殊路径，兼顾 `mm_struct` 引用计数。`dup_mmap` 按 vma 粒度复制父进程合法虚拟内存区域，保持区间顺序和权限一致。`copy_range` 按页粒度复制页面内容并建立新的页表映射，确保源页内容完整、目标页映射有效、权限位语义一致，并正确处理页表更新和引用计数。涉及进程树、哈希表、状态位和内存映射的修改应在合适临界区内完成。
-
-**输出要求**：直接进行文件操作，以工程真实代码为准修改实际文件；允许且需要修改 `kern/mm/pmm.c` 中的 `copy_range`，但不得引入与进程复制无关功能；不得修改既有函数签名，不得臆造页表或 trapframe 布局。
-
-[RELY]
-- `do_fork` 是进程复制总入口，负责组织子进程创建、进程树接入和后续调度上下文。
-- `copy_mm` 决定新进程共享还是复制地址空间；普通 `fork` 路径主要体现为复制用户地址空间。
-- `dup_mmap` 按 vma 粒度复制父进程合法虚拟内存区域。
-- `copy_range` 按页粒度复制页面内容并建立新页表映射。
-- 可借助：`alloc_proc`、`setup_kstack`、`copy_thread`、`get_pid`、`set_links`、`hash_proc`、`wakeup_proc`、`mm_create`、`setup_pgdir`、`lock_mm/unlock_mm`、`find_vma`、`get_pte`、`page_insert`、`page2kva`、`pte2page`、`alloc_page`、`current`、`proc_list`、`hash_list`、`proc_struct`、`mm_struct`、`vma_struct`、`trapframe` 等。
-- 用户可见语义：父进程得到子进程 PID，子进程从 0 返回。
 
 [GUARANTEE]
-必须实现或完善：
-```c
-int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
-static int copy_mm(uint32_t clone_flags, struct proc_struct *proc);
-int dup_mmap(struct mm_struct *to, struct mm_struct *from);
-int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
-```
-可以添加内部辅助逻辑、局部变量和注释；不得修改上述函数签名，不得修改无关接口，不得引入与进程复制、地址空间复制和页复制无关的功能。
+
+必须完成以下 Lab 6 调度字段的初始化：
+
+1. `rq`：按照 `struct proc_struct` 中该字段的实际类型和项目现有约定，将其设置为正确的初始状态。若该字段为运行队列指针，应按照项目约定初始化为空指针。
+2. `run_link`：使用项目提供的链表初始化接口，将运行队列链表节点初始化为空闲状态。
+3. `time_slice`：按照 Lab 6 调度器的实际设计和项目现有默认时间片配置，设置合理的初始时间片。
+4. `lab6_run_pool`：使用项目提供的斜堆节点初始化接口，将 Stride 调度使用的节点初始化为合法的独立节点状态。
+5. `lab6_stride`：根据项目中 Stride 调度器的实际实现和初始化约定，设置正确的初始值。
+6. `lab6_priority`：根据项目中 Stride 调度器的优先级定义和默认配置，设置合适的初始优先级。
+
+允许添加：
+- 必要的初始化语句。
+- 必要的局部注释。
+- 与现有数据结构相匹配的初始化代码。
+
+但不得：
+- 删除或改写前序实验对其他进程控制块字段的初始化。
+- 修改 `struct proc_struct` 的定义。
+- 修改 `alloc_proc()` 的函数签名。
+- 修改运行队列或调度器的实现。
+- 引入与进程控制块初始化无关的功能。
+- 在 `alloc_proc()` 中提前将新进程加入运行队列。
+- 自行臆造链表、斜堆节点的初始化接口或调度参数。
+- 修改 `pmm.c` 或其他无关文件。
 
 [SPECIFICATION]
-## do_fork
-**Pre-Condition**：当前进程有效；`clone_flags`、`stack`、`tf` 按工程约定传入。
-**Post-Condition**：分配并初始化子进程控制块、内核栈、trapframe 和 PID；按 `clone_flags` 调用 `copy_mm`；设置进程关系、哈希表、状态和调度上下文；子进程可被调度；返回父进程可见的子进程 PID 语义。
-**Case 1**：普通用户进程 fork：复制地址空间，子进程从 0 返回。
-**Case 2**：内核线程等特殊路径：按 `clone_flags` 不复制用户地址空间，复用同一框架。
-**Case 3**：资源失败：按既有错误路径清理，不得留下半接入进程树的状态。
 
-## copy_mm
-**Pre-Condition**：目标 `proc` 已分配；当前进程 `mm` 状态可读；锁接口可用。
-**Post-Condition**：普通 fork 路径为子进程建立独立 `mm` 并复制 vma/页映射；特殊路径按标志决定共享或跳过；引用计数和锁正确。
-**Case 1**：需要复制：创建新 `mm`，调用 `dup_mmap` 完成复制。
-**Case 2**：无需复制：按工程既有语义处理，不得误复制或破坏父进程地址空间。
+## alloc_proc()
 
-## dup_mmap
-**Pre-Condition**：`to`、`from` 有效；`from` 的 vma 链表可遍历。
-**Post-Condition**：按 vma 粒度在 `to` 中建立对应区域，保持区间顺序、范围和权限一致；通过 `copy_range` 复制实际页映射。
-**Case 1**：正常 vma：完成区域复制和页复制。
-**Case 2**：复制失败：按既有错误路径回滚或清理，不得留下重叠或非法区域。
+**Pre-Condition**：
 
-## copy_range
-**Pre-Condition**：源页表 `from`、目标页表 `to` 有效；`[start,end)` 为待复制范围；`share` 按工程语义使用。
-**Post-Condition**：逐页复制源页内容到新页，建立目标页表映射，权限位与源页面语义一致；页表更新和引用计数正确。
-**Case 1**：源页存在：复制内容并建立有效映射。
-**Case 2**：源页不存在或分配失败：按既有逻辑跳过或报错，不得建立无效映射。
-```
+- 前序实验的 `alloc_proc()` 函数及其已有初始化代码已经存在。
+- `struct proc_struct` 已经包含 Lab 6 新增的调度相关字段。
+- 项目中已经提供或实现了运行队列、链表和斜堆相关的数据结构及初始化接口。
+- Lab 6 调度器已经定义了时间片、Stride 和优先级相关的使用约定。
+- 当前需要在指定标记位置补充 Lab 6 初始化代码。
 
-## 功能模块四：其余系统调用功能
+**Post-Condition**：
 
-```text
-[PROMPT]
-**任务**：修改 `kern/process/proc.c` 中的 `int do_exit(int error_code)`、`int do_yield(void)`、`int do_kill(int pid)`。实现用户态系统调用中进程退出、主动让出 CPU 和终止指定进程三类进程控制动作，并与 `do_wait`、调度器和资源回收逻辑形成进程生命周期闭环。
+- `alloc_proc()` 保留前序实验已有的全部初始化逻辑。
+- 新增的六个调度字段均得到正确初始化。
+- 所有链表节点和斜堆节点均处于合法的初始状态。
+- 运行队列相关指针处于符合项目约定的初始状态。
+- 时间片、Stride 和优先级具有确定的初始值。
+- 新创建的进程尚未被加入任何运行队列。
+- 初始化后的进程控制块可以安全地交由后续进程创建和调度流程使用。
 
-**操作要求**：必须先阅读工程实际代码，严格依据已有 `proc_struct`、`mm_struct`、`wait_state`、`PF_EXITING`、`PROC_ZOMBIE`、`WT_CHILD`、`WT_INTERRUPTED`、`schedule`、`wakeup_proc`、`exit_mmap`、`put_pgdir`、`mm_destroy`、`unhash_proc`、`remove_links`、`local_intr_save/local_intr_restore` 等真实定义实现。保留现有代码，只补全或完善上述函数及必要内部逻辑；不要删除既有逻辑，不要修改无关文件，不要修改上述函数签名。`do_exit` 不能让 `idleproc` 和 `initproc` 退出，必须保证在变成僵尸前完成必要资源处理，正确释放用户地址空间、标记僵尸态并通知父进程回收。`do_yield` 必须与 `need_resched`、当前进程状态和中断时机保持一致，使调度器尽快重新调度。`do_kill` 修改目标进程状态标志时需考虑目标是否正在等待以及是否需要立即唤醒。涉及进程状态转换时不得在临界区外留下半更新状态，并必须与 `do_wait` 的父子关系、等待状态和僵尸回收逻辑完全匹配。
+**Case 1：正常进程控制块初始化**
 
-**输出要求**：直接进行文件操作，以工程真实代码为准修改实际文件；不要引入无关功能；不得修改 `do_exit`、`do_yield`、`do_kill` 既有函数签名，不得破坏调度器和等待/唤醒机制。
+- 触发条件：调用 `alloc_proc()` 创建新的进程控制块。
+- 执行行为：在完成原有初始化逻辑的基础上，初始化全部 Lab 6 调度相关字段。
+- 预期结果：新进程控制块的所有相关字段均具有合法且确定的初始状态。
+
+**Case 2：运行队列字段初始化**
+
+- 触发条件：初始化 `rq` 和 `run_link`。
+- 执行行为：根据实际字段类型和运行队列实现，正确初始化运行队列相关指针和链表节点。
+- 预期结果：不会出现未初始化指针、非法链表节点或错误的队列归属关系。
+
+**Case 3：Stride 调度字段初始化**
+
+- 触发条件：初始化 `lab6_run_pool`、`lab6_stride` 和 `lab6_priority`。
+- 执行行为：根据实际 Stride 调度器实现和斜堆节点定义，使用正确的初始化方式及初始参数。
+- 预期结果：新进程能够安全地参与后续 Stride 调度相关操作。
+
+**Case 4：时间片初始化**
+
+- 触发条件：初始化 `time_slice`。
+- 执行行为：依据项目中调度器的默认时间片配置和初始化约定设置初始值。
+- 预期结果：时间片不会处于未定义状态，并且符合 RR 或 Stride 调度框架的实际使用要求。
+
+**最终检查要求**：
+
+1. 检查六个 Lab 6 调度字段是否全部初始化。
+2. 检查链表节点和斜堆节点是否使用正确的初始化接口。
+3. 检查时间片、Stride 和优先级是否符合项目实际约定。
+4. 检查原有进程控制块初始化代码是否完整保留。
+5. 检查是否存在提前将进程加入运行队列的操作。
+6. 在不修改无关文件的前提下，尽可能进行编译或相关检查。
+
+**输出要求**：直接修改项目中的 `kern/process/proc.c` 实际文件，不要仅提供代码片段或修改建议。完成后简要说明修改的位置、六个字段的初始化方式及其依据，并列出实际执行的检查结果。不得声称执行了未实际执行的编译或测试。
+
+## 任务二
+
+# [PROMPT]
+
+**任务**：修改文件 `kern/trap/trap.c`，实现或完善 `interrupt_handler()` 函数中 Lab 6 对时钟中断处理逻辑的更新。
+
+`interrupt_handler()` 负责处理系统运行过程中产生的各种中断。Lab 6 引入了 RR 和 Stride 等调度算法，调度器需要依赖时钟中断持续获得时钟节拍，以更新当前进程的剩余时间片，并在必要时设置重新调度标志。
+
+因此，需要在保留实验三已有中断处理逻辑的基础上，完善 `IRQ_S_TIMER` 分支，使其在重新设置下一次时钟事件、更新系统时钟计数后，通过 `sched_class_proc_tick(current)` 将时钟节拍交给当前调度类处理，从而使 RR 或 Stride 调度器能够按照各自的策略更新进程时间片和 `need_resched` 状态。
+
+**操作要求**：你必须在项目中修改实际文件 `kern/trap/trap.c`，保留文件中的现有代码，只在标有 `//lab6 function1-2 YOUR CODE update interrupt_handler` 的位置完成 Lab 6 更新。不要删除或改写实验三已有的其他中断处理逻辑，不要修改无关文件，不要修改 `interrupt_handler()` 的函数签名。
+
+必须先阅读并严格依据项目中实际的 `interrupt_handler()` 实现、`struct trapframe` 定义、`IRQ_S_TIMER` 中断处理方式、时钟事件设置接口、时钟计数变量以及调度框架提供的 `sched_class_proc_tick()` 函数声明和实现进行修改。
+
+不得自行假设时钟事件设置函数、时钟计数变量、当前进程指针或调度接口的名称和调用方式。不得在中断处理函数中直接实现 RR 或 Stride 的具体调度算法。
+
+实现方式不限定为某一种固定代码形式，但必须保证时钟中断持续触发，并将时钟节拍正确传递给当前调度类处理。
 
 [RELY]
-- `current` 提供当前进程；`schedule` 负责调度切换；`wakeup_proc` 负责唤醒。
-- `do_wait` 与 `do_exit` 共同构成父子等待和僵尸回收闭环。
-- 可借助：`user_mem_check`、`exit_mmap`、`put_pgdir`、`mm_destroy`、`unhash_proc`、`remove_links`、`local_intr_save/local_intr_restore`、`proc_struct`、`mm_struct`、`wait_state`、`PF_EXITING`、`PROC_ZOMBIE`、`WT_CHILD`、`WT_INTERRUPTED` 等。
-- 用户侧看到 `exit`、`yield`、`kill` 等简单进程控制接口；内核侧看到 `do_exit`、`do_yield`、`do_kill` 与调度、回收紧密结合的处理入口。
+
+```c
+// 1. 需要修改的函数
+
+void interrupt_handler(struct trapframe *tf);
+// 所在文件：kern/trap/trap.c
+
+// 2. 修改位置
+
+//lab6 function1-2 YOUR CODE update interrupt_handler
+
+// 3. 需要完善的中断分支
+
+IRQ_S_TIMER
+// 系统时钟中断
+
+// 4. 需要使用的调度接口
+
+sched_class_proc_tick(current);
+```
 
 [GUARANTEE]
-必须实现或完善：
-```c
-int do_exit(int error_code);
-int do_yield(void);
-int do_kill(int pid);
-```
-可以添加内部辅助逻辑、局部变量和注释；不得修改上述函数签名，不得修改无关接口，不得引入与进程退出、让出和终止无关的功能。
+
+必须完成以下时钟中断处理逻辑：
+
+1. **重新设置下一次时钟事件**：在处理当前时钟中断时，按照项目已有的时钟事件设置接口和时间间隔，安排下一次时钟事件，确保时钟中断能够持续触发。
+2. **更新时钟计数**：按照实验三已有的时钟计数更新方式，正确递增系统时钟计数，不得改变原有计数逻辑的含义。
+3. **调用调度器节拍接口**：在 `current` 有效时，调用 `sched_class_proc_tick(current)`，将当前时钟节拍交给调度框架处理。
+4. **保持调度算法独立**：由当前调度类负责更新进程剩余时间片和 `need_resched` 状态，不得在 `interrupt_handler()` 中直接编写 RR 或 Stride 的具体调度逻辑。
+5. **保留其他中断处理逻辑**：不能删除、绕过或破坏实验三中已有的其他中断原因处理分支。
+
+允许添加：
+- 必要的时钟中断处理语句。
+- 必要的条件判断。
+- 必要的局部注释。
+
+但不得：
+- 修改 `interrupt_handler()` 的函数签名。
+- 修改 `struct trapframe` 的定义。
+- 修改 `sched_class_proc_tick()` 的函数签名或实现。
+- 删除或改写其他中断原因的处理逻辑。
+- 在中断处理函数中直接实现 RR 或 Stride 调度算法。
+- 自行臆造时钟事件设置接口、时钟计数变量或时间间隔。
+- 在 `current` 无效时调用 `sched_class_proc_tick(current)`。
+- 修改 `pmm.c` 或其他无关文件。
+- 引入与时钟中断及调度节拍传递无关的功能。
 
 [SPECIFICATION]
-## do_exit
-**Pre-Condition**：当前进程有效；`error_code` 按工程约定传入；当前进程不是 `idleproc` 或 `initproc`。
-**Post-Condition**：完成当前进程必要资源处理，释放用户地址空间并清理相关 mm 资源；将进程标记为僵尸态；按工程逻辑唤醒父进程或通知等待者；最终进入调度器，不再返回用户态。
-**Case 1**：普通进程退出：资源清理、僵尸化、父进程可回收。
-**Case 2**：`idleproc`/`initproc`：不得按普通进程退出路径销毁，按工程既有保护逻辑处理。
-**Case 3**：存在等待父进程：与 `do_wait` 的 `WT_CHILD` 等逻辑匹配，避免僵尸无人回收或父进程永久睡眠。
 
-## do_yield
-**Pre-Condition**：当前进程可运行；调度标志和中断状态可读。
-**Post-Condition**：当前进程按工程语义让出 CPU，设置或配合 `need_resched` 和进程状态，使调度器尽快重新调度；不得破坏进程状态机。
-**Case 1**：正常让出：进入调度路径并保留后续可运行机会。
-**Case 2**：临界状态：与中断/调度时机保持一致，不得留下半更新状态。
+## interrupt_handler()
 
-## do_kill
-**Pre-Condition**：目标 `pid` 按工程约定传入；目标进程查找接口可用。
-**Post-Condition**：向目标进程发送退出意图，按工程语义设置退出/终止标志；若目标正在等待，按需要唤醒或使其进入退出路径；不得破坏无关进程状态。
-**Case 1**：目标存在且可终止：标记退出意图并配合调度/唤醒。
-**Case 2**：目标不存在或不可终止：按既有错误语义返回，不得误改其他进程状态。
+**Pre-Condition**：
+
+- 实验三已有的 `interrupt_handler()` 函数及中断处理逻辑已经存在。
+- 当前系统已经具备时钟中断处理机制。
+- 项目中已经定义 `IRQ_S_TIMER` 中断原因。
+- Lab 6 调度框架已经提供 `sched_class_proc_tick()` 接口。
+- 当前运行进程通过项目已有的 `current` 指针获取。
+- 当前需要在指定标记位置补充 Lab 6 的时钟中断处理逻辑。
+
+**Post-Condition**：
+
+- 原有实验三中断处理逻辑完整保留。
+- `IRQ_S_TIMER` 分支能够重新设置下一次时钟事件。
+- 系统时钟计数按照原有方式正确更新。
+- 当 `current` 有效时，将时钟节拍传递给 `sched_class_proc_tick(current)`。
+- 当前调度类能够根据自身策略处理时间片消耗。
+- RR 或 Stride 调度器能够通过统一的节拍接口更新相关调度状态。
+- 当进程需要重新调度时，能够按照调度框架已有机制设置 `need_resched`。
+- 时钟中断能够持续触发，不会因为本次处理而停止。
+
+**Case 1：正常时钟中断处理**
+
+- 触发条件：系统收到 `IRQ_S_TIMER` 时钟中断。
+- 执行行为：按照原有逻辑设置下一次时钟事件，更新时钟计数，并检查当前运行进程是否有效。
+- 预期结果：时钟事件持续产生，系统时钟计数正常更新。
+
+**Case 2：当前进程有效**
+
+- 触发条件：时钟中断发生时，`current` 指向有效的当前运行进程。
+- 执行行为：调用 `sched_class_proc_tick(current)`，将当前时钟节拍交给调度框架。
+- 预期结果：当前调度类能够根据自身算法更新进程的时间片和重新调度状态。
+
+**Case 3：当前进程无效**
+
+- 触发条件：时钟中断发生时，`current` 不存在或处于项目定义的无效状态。
+- 执行行为：不对无效的进程指针调用 `sched_class_proc_tick()`，但仍然保证下一次时钟事件正常设置，时钟计数正常更新。
+- 预期结果：不会因为无效的当前进程指针产生非法访问，同时系统时钟中断机制保持正常运行。
+
+**Case 4：RR 调度器时钟节拍处理**
+
+- 触发条件：当前调度类为 RR 调度类，且时钟中断发生时存在有效的当前运行进程。
+- 执行行为：通过 `sched_class_proc_tick(current)` 将时钟节拍交给 RR 调度器。
+- 预期结果：由 RR 调度器根据自身实现更新剩余时间片，并在需要时设置 `need_resched`，而不是由 `interrupt_handler()` 直接修改 RR 调度状态。
+
+**Case 5：Stride 调度器时钟节拍处理**
+
+- 触发条件：当前调度类为 Stride 调度类，且时钟中断发生时存在有效的当前运行进程。
+- 执行行为：通过统一的 `sched_class_proc_tick(current)` 接口传递时钟节拍。
+- 预期结果：由 Stride 调度器按照自身实现处理时间片和重新调度状态，保证调度算法与中断处理逻辑相互独立。
+
+**最终检查要求**：
+
+1. 检查 `IRQ_S_TIMER` 分支是否重新设置下一次时钟事件。
+2. 检查系统时钟计数是否按照原有方式正确更新。
+3. 检查是否在 `current` 有效时调用 `sched_class_proc_tick(current)`。
+4. 检查是否保留了实验三已有的其他中断处理逻辑。
+5. 检查是否错误地在中断处理函数中直接实现 RR 或 Stride 调度算法。
+6. 检查时钟中断是否能够持续触发。
+7. 在不修改无关文件的前提下，尽可能进行编译或相关检查。
+
+**输出要求**：直接修改项目中的 `kern/trap/trap.c` 实际文件，不要仅提供代码片段或修改建议。完成后简要说明修改的位置、时钟中断处理流程、调度接口调用方式及其依据，并列出实际执行的检查结果。不得声称执行了未实际执行的编译或测试。
+
+### 功能模块二
+
+# [PROMPT]
+
+**任务**：修改文件 `kern/schedule/default_sched.c`，实现完整的 RR（Round Robin，时间片轮转）调度模块。
+
+RR 调度器通过维护一个先进先出的运行队列，实现多个可运行进程之间的时间片轮转调度。每个进程在获得 CPU 后拥有一定的时间片，当时间片耗尽时，调度器通过设置 `need_resched` 标记请求重新调度，使其他可运行进程有机会获得 CPU。
+
+本任务需要在 `kern/schedule/default_sched.c` 中标有 `//lab6 function2 YOUR CODE` 的位置，实现以下五个函数，并定义 `default_sched_class`，将 RR 调度算法接入统一调度框架：
+
+```c
+static void RR_init(struct run_queue *rq);
+
+static void RR_enqueue(struct run_queue *rq, struct proc_struct *proc);
+
+static void RR_dequeue(struct run_queue *rq, struct proc_struct *proc);
+
+static struct proc_struct *RR_pick_next(struct run_queue *rq);
+
+static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 ```
+
+**操作要求**：你必须在项目中修改实际文件 `kern/schedule/default_sched.c`，保留文件中的现有代码，只在标有 `//lab6 function2 YOUR CODE` 的位置完成 RR 调度模块的实现和必要补充。
+
+不要删除或改写前序实验及调度框架已经存在的代码，不要修改无关文件，不要修改 `sched.h`、`proc.h` 中已有的数据结构定义，也不要修改其他调度算法的实现。
+
+必须先阅读并严格依据项目中实际的 `struct sched_class`、`struct run_queue`、`struct proc_struct` 定义，以及通用调度框架、进程状态转换宏、链表操作接口和已有调度器实现进行编码。
+
+不得自行假设结构体字段、函数接口、宏定义、时间片默认值或进程状态。必须保证五个 RR 调度函数与 `default_sched_class` 的接口和行为符合项目实际调度框架的要求。
+
+实现方式不限定为某一种固定代码形式，但必须保证运行队列维护、进程入队出队、下一进程选择和时钟节拍处理完整，并与 Lab 6 通用调度框架正确配合。
+
+[RELY]
+
+// 1. 需要修改的文件
+
+kern/schedule/default_sched.c
+
+// 2. 修改位置
+
+//lab6 function2 YOUR CODE
+
+// 3. 需要实现的函数
+
+static void RR_init(struct run_queue *rq);
+
+static void RR_enqueue(struct run_queue *rq, struct proc_struct *proc);
+
+static void RR_dequeue(struct run_queue *rq, struct proc_struct *proc);
+
+static struct proc_struct *RR_pick_next(struct run_queue *rq);
+
+static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+
+// 4. 需要定义的调度类接口
+
+struct sched_class default_sched_class;
+
+[GUARANTEE]
+
+必须实现以下五项 RR 调度操作，并将其正确接入统一调度框架。
+
+1. **RR_init(struct run_queue *rq)**
+
+负责初始化 RR 运行队列。
+
+要求：
+- 使用项目已有的链表初始化接口初始化 `run_list`。
+- 正确初始化运行队列中的进程数量 `proc_num`。
+- 根据项目已有的时间片配置，初始化 `max_time_slice`。
+- 不得在初始化过程中加入任何进程。
+- 不得破坏运行队列中其他已有字段或初始化约定。
+
+2. **RR_enqueue(struct run_queue *rq, struct proc_struct *proc)**
+
+负责将可运行进程加入 RR 运行队列。
+
+要求：
+- 根据实际数据结构，将进程的 `run_link` 插入运行队列。
+- 使用 `list_add_before()` 等项目已有接口维护先进先出的队列顺序。
+- 正确维护进程的 `rq` 字段，使其反映当前所属运行队列。
+- 正确维护 `proc_num`。
+- 按照项目已有约定，为新入队进程设置合适的时间片。
+- 防止同一个进程重复入队。
+- 使用 `assert()` 等机制检查必要的前置条件。
+- 不得破坏已有队列中其他进程的顺序。
+
+3. **RR_dequeue(struct run_queue *rq, struct proc_struct *proc)**
+
+负责将指定进程从 RR 运行队列中移除。
+
+要求：
+- 根据实际队列关系找到并移除进程的 `run_link`。
+- 使用 `list_del_init()` 等项目已有接口完成节点删除及重新初始化。
+- 正确更新进程的 `rq` 字段。
+- 正确递减 `proc_num`。
+- 防止对未入队进程或不属于当前运行队列的进程执行非法删除。
+- 保证出队后链表结构完整，不留下悬空或未初始化节点。
+- 使用必要的断言检查运行队列和进程之间的归属关系。
+
+4. **RR_pick_next(struct run_queue *rq)**
+
+负责从 RR 运行队列中选择下一个可运行进程。
+
+要求：
+- 使用 `list_empty()` 判断运行队列是否为空。
+- 当队列为空时返回 `NULL`。
+- 当队列非空时，通过 `list_next()` 获取队首节点。
+- 使用 `le2proc()` 将链表节点转换为对应的 `struct proc_struct *`。
+- 返回队首的可运行进程。
+- 不得在该函数中擅自破坏运行队列链表结构。
+- 不得错误地修改 `proc_num` 或进程所属队列。
+
+5. **RR_proc_tick(struct run_queue *rq, struct proc_struct *proc)**
+
+负责处理当前进程获得的一个时钟节拍。
+
+要求：
+- 按照项目中 RR 调度器的时间片约定，正确处理当前进程的剩余时间片。
+- 在时间片有效时，正确递减 `time_slice`。
+- 当时间片耗尽时，正确设置 `need_resched`，通知调度框架重新调度。
+- 不得在该函数中直接执行进程切换。
+- 不得在该函数中直接调用其他调度算法的实现。
+- 正确处理空指针、无效时间片和空闲进程等边界情况，具体处理方式必须符合项目现有约定。
+
+6. **default_sched_class**
+
+负责将 RR 调度器接入统一调度框架。
+
+要求：
+- 按照 `sched.h` 中 `struct sched_class` 的真实定义初始化调度类对象。
+- 正确关联 RR 调度器的五个操作函数。
+- 保持结构体成员顺序、成员类型和接口签名完全一致。
+- 确保通用调度框架能够通过 `default_sched_class` 调用 RR 调度器的各项操作。
+- 不得臆造额外的调度类成员或修改统一调度接口。
+
+允许添加：
+- 五个 RR 调度函数的完整实现。
+- `default_sched_class` 的定义。
+- 必要的局部辅助代码和注释。
+- 与现有代码风格一致的断言和边界检查。
+
+但不得：
+- 修改 `struct sched_class` 的定义。
+- 修改 `struct run_queue` 的定义。
+- 修改 `struct proc_struct` 的定义。
+- 修改其他调度算法的实现。
+- 删除前序实验已有代码。
+- 修改进程创建、销毁或上下文切换等无关逻辑。
+- 在 RR 调度器中实现 Stride 调度算法。
+- 引入与 RR 调度无关的功能。
+
+[SPECIFICATION]
+
+## RR_init()
+
+**Pre-Condition**：
+
+- `rq` 指向一个有效的运行队列结构体。
+- 项目中已经定义 `struct run_queue`。
+- 项目中已经提供链表初始化接口。
+- Lab 6 调度框架已经定义运行队列最大时间片的配置约定。
+
+**Post-Condition**：
+
+- `run_list` 被初始化为空链表。
+- `proc_num` 被初始化为 0。
+- `max_time_slice` 被设置为符合项目约定的最大时间片。
+- 不向运行队列中添加任何进程。
+- 运行队列处于可以正常接受进程入队操作的状态。
+
+**Case 1：正常初始化**
+
+- 触发条件：调用 `RR_init(rq)`。
+- 执行行为：初始化运行队列链表、进程数量和最大时间片。
+- 预期结果：运行队列为空，相关字段具有合法初始值。
+
+**Case 2：初始化参数无效**
+
+- 触发条件：传入的运行队列指针不符合项目约定。
+- 执行行为：按照项目已有断言和错误处理约定处理，不得继续访问非法结构体。
+- 预期结果：避免产生非法内存访问。
+
+## RR_enqueue()
+
+**Pre-Condition**：
+
+- `rq` 指向有效的 RR 运行队列。
+- `proc` 指向有效的进程控制块。
+- 进程满足项目规定的可入队条件。
+- 进程当前未处于其他运行队列中。
+
+**Post-Condition**：
+
+- 进程的 `run_link` 被正确插入 `run_list`。
+- 进程的 `rq` 字段指向当前运行队列。
+- `proc_num` 正确递增。
+- 进程的 `time_slice` 按照 RR 调度规则获得合适的初始值。
+- 运行队列保持先进先出的顺序。
+- 不存在重复入队的情况。
+
+**Case 1：正常进程入队**
+
+- 触发条件：一个有效的可运行进程需要加入运行队列。
+- 执行行为：将进程插入队列末尾，更新 `rq`、`proc_num` 和时间片。
+- 预期结果：进程成为运行队列中的有效成员。
+
+**Case 2：重复入队**
+
+- 触发条件：待入队进程已经存在于运行队列中。
+- 执行行为：使用断言或项目已有机制阻止重复入队。
+- 预期结果：不会重复插入同一个链表节点，也不会错误增加 `proc_num`。
+
+**Case 3：进程已经属于其他运行队列**
+
+- 触发条件：待入队进程的 `rq` 表明其已经属于其他运行队列。
+- 执行行为：按照项目已有队列归属约定处理，不得直接破坏原运行队列。
+- 预期结果：不会造成进程同时属于多个运行队列。
+
+## RR_dequeue()
+
+**Pre-Condition**：
+
+- `rq` 指向有效的运行队列。
+- `proc` 指向有效的进程控制块。
+- 进程已经处于当前运行队列中。
+
+**Post-Condition**：
+
+- 进程的 `run_link` 被正确删除并重新初始化。
+- 进程的 `rq` 字段按照项目约定恢复为空闲队列归属状态。
+- `proc_num` 正确递减。
+- 其他进程的运行队列顺序保持不变。
+
+**Case 1：正常出队**
+
+- 触发条件：指定进程已经在当前运行队列中。
+- 执行行为：删除对应链表节点，更新进程所属队列和进程数量。
+- 预期结果：指定进程不再属于该运行队列。
+
+**Case 2：队列为空**
+
+- 触发条件：当前运行队列没有任何进程。
+- 执行行为：按照项目断言约定处理非法出队操作。
+- 预期结果：不发生非法链表访问，队列状态不被破坏。
+
+**Case 3：进程不属于当前队列**
+
+- 触发条件：进程的 `rq` 与传入的 `rq` 不一致，或者进程尚未入队。
+- 执行行为：使用断言等机制检查队列归属关系，避免错误删除。
+- 预期结果：不会破坏其他运行队列或错误修改 `proc_num`。
+
+## RR_pick_next()
+
+**Pre-Condition**：
+
+- `rq` 指向有效的运行队列。
+- 运行队列中的链表结构合法。
+
+**Post-Condition**：
+
+- 当运行队列非空时，返回队首进程。
+- 当运行队列为空时，返回 `NULL`。
+- 不修改运行队列中的链表结构。
+- 不改变 `proc_num` 和进程所属队列信息。
+
+**Case 1：运行队列非空**
+
+- 触发条件：`run_list` 中至少存在一个进程。
+- 执行行为：获取队首链表节点，并通过 `le2proc()` 转换为进程控制块指针。
+- 预期结果：返回队首可运行进程。
+
+**Case 2：运行队列为空**
+
+- 触发条件：`run_list` 为空。
+- 执行行为：通过 `list_empty()` 判断队列状态。
+- 预期结果：返回 `NULL`，不执行非法链表转换。
+
+## RR_proc_tick()
+
+**Pre-Condition**：
+
+- `rq` 指向有效的运行队列。
+- `proc` 指向当前需要处理时钟节拍的进程。
+- 时钟中断处理函数能够通过调度框架调用该函数。
+
+**Post-Condition**：
+
+- 当前进程的剩余时间片按照 RR 规则正确更新。
+- 时间片耗尽时设置 `need_resched`。
+- 时间片未耗尽时不提前触发重新调度。
+- 不直接执行进程切换。
+- 不破坏运行队列及进程控制块的其他字段。
+
+**Case 1：时间片正常消耗**
+
+- 触发条件：当前进程具有有效的剩余时间片。
+- 执行行为：按照项目约定递减 `time_slice`。
+- 预期结果：剩余时间片正确减少，未耗尽时不设置新的重新调度请求。
+
+**Case 2：时间片耗尽**
+
+- 触发条件：当前进程的时间片已经耗尽，或者本次节拍使时间片达到耗尽状态。
+- 执行行为：按照项目时间片边界约定设置 `need_resched`。
+- 预期结果：通知通用调度框架重新选择下一个进程。
+
+**Case 3：空闲进程**
+
+- 触发条件：当前处理的进程为项目定义的空闲进程。
+- 执行行为：参考项目现有空闲进程判断方式，避免对空闲进程执行不符合 RR 约定的时间片处理。
+- 预期结果：空闲进程不会破坏正常 RR 调度流程。
+
+**Case 4：无效时间片**
+
+- 触发条件：进程剩余时间片已经为 0 或处于项目定义的无效状态。
+- 执行行为：根据 RR 调度规则和现有调度框架约定正确设置重新调度状态。
+- 预期结果：不会出现时间片无效时继续错误递减或产生整数下溢的情况。
+
+## default_sched_class
+
+**Pre-Condition**：
+
+- `struct sched_class` 已经在 `sched.h` 中定义。
+- RR 五个调度函数已经实现。
+- 通用调度框架需要通过调度类对象调用具体调度算法。
+
+**Post-Condition**：
+
+- `default_sched_class` 被正确定义。
+- 其五个成员分别关联：
+  - `RR_init`
+  - `RR_enqueue`
+  - `RR_dequeue`
+  - `RR_pick_next`
+  - `RR_proc_tick`
+- 调度框架能够通过统一接口调用 RR 调度算法。
+- 不改变通用调度框架的原有接口。
+
+**Case 1：调度类初始化**
+
+- 触发条件：系统初始化并选择默认调度类。
+- 执行行为：通过 `default_sched_class` 获取 RR 调度操作函数。
+- 预期结果：五个调度接口均能够正确调用。
+
+**Case 2：调度框架调用 RR 接口**
+
+- 触发条件：通用调度框架执行运行队列初始化、入队、出队、进程选择或时钟节拍处理。
+- 执行行为：分别调用对应的 RR 调度函数。
+- 预期结果：RR 调度器能够完整参与进程调度流程。
+
+**Case 3：接口不匹配**
+
+- 触发条件：`struct sched_class` 的实际成员与预期存在差异。
+- 执行行为：重新检查 `sched.h` 中的成员声明、函数指针类型和顺序。
+- 预期结果：确保 `default_sched_class` 的定义与工程真实接口完全一致。
+
+## 综合调度流程要求
+
+RR 调度器必须保证以下流程能够正常工作：
+
+1. 系统初始化时，通过 `RR_init()` 初始化运行队列。
+2. 可运行进程通过 `RR_enqueue()` 加入运行队列。
+3. 调度框架通过 `RR_pick_next()` 选择队首进程。
+4. 进程不再处于运行队列时，通过 `RR_dequeue()` 正确移除。
+5. 时钟中断发生时，通过 `RR_proc_tick()` 更新当前进程的剩余时间片。
+6. 当时间片耗尽时，设置 `need_resched`，由通用调度框架完成后续重新调度。
+
+整个过程中必须保证以下状态的一致性：
+
+- `run_link`：正确反映进程是否处于运行队列中。
+- `rq`：正确记录进程所属的运行队列。
+- `proc_num`：准确记录运行队列中的进程数量。
+- `time_slice`：正确反映进程剩余时间片。
+- `need_resched`：正确反映当前进程是否需要重新调度。
+
+## 最终检查要求
+
+1. 检查五个 RR 函数是否全部实现。
+2. 检查 `default_sched_class` 是否正确定义并关联五个 RR 函数。
+3. 检查运行队列初始化是否正确。
+4. 检查进程入队和出队是否正确维护 `run_link`、`rq` 和 `proc_num`。
+5. 检查是否能够正确选择队首进程。
+6. 检查时间片是否按照 RR 规则递减。
+7. 检查时间片耗尽时是否正确设置 `need_resched`。
+8. 检查空队列、重复入队、非法出队、空闲进程和无效时间片等边界情况。
+9. 检查是否使用了项目已有的链表接口、进程转换宏和断言机制。
+10. 检查是否保留了原有代码，没有修改无关文件。
+11. 执行项目支持的编译和测试，优先执行 `make grade`，确认 RR 调度模块能够通过测试。
+
+**输出要求**：直接修改项目中的 `kern/schedule/default_sched.c` 实际文件，不要仅提供代码片段或修改建议。

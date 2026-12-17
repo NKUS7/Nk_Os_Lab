@@ -6,8 +6,10 @@
 #include <pmm.h>
 #include <vmm.h>
 #include <assert.h>
+#include <clock.h>
 #include <error.h>
 
+//lab5 请补充你在lab5中的代码
 static int sys_exit(uint64_t arg[]);
 static int sys_fork(uint64_t arg[]);
 static int sys_wait(uint64_t arg[]);
@@ -17,22 +19,9 @@ static int sys_kill(uint64_t arg[]);
 static int sys_getpid(uint64_t arg[]);
 static int sys_putc(uint64_t arg[]);
 static int sys_pgdir(uint64_t arg[]);
+static int sys_gettime(uint64_t arg[]);
+static int sys_lab6_set_priority(uint64_t arg[]);
 
-static int (*syscalls[])(uint64_t arg[]) = {
-    [SYS_exit]              sys_exit,
-    [SYS_fork]              sys_fork,
-    [SYS_wait]              sys_wait,
-    [SYS_exec]              sys_exec,
-    [SYS_yield]             sys_yield,
-    [SYS_kill]              sys_kill,
-    [SYS_getpid]            sys_getpid,
-    [SYS_putc]              sys_putc,
-    [SYS_pgdir]             sys_pgdir,
-};
-
-#define NUM_SYSCALLS        ((sizeof(syscalls)) / (sizeof(syscalls[0])))
-
-//lab5 function1 2412806
 static int sys_exit(uint64_t arg[])
 {
     return do_exit((int)arg[0]);
@@ -100,6 +89,34 @@ static int sys_pgdir(uint64_t arg[])
     print_pgdir();
     return 0;
 }
+
+static int sys_gettime(uint64_t arg[])
+{
+    return (int)ticks * 10;
+}
+
+static int sys_lab6_set_priority(uint64_t arg[])
+{
+    uint64_t priority = (uint64_t)arg[0];
+    lab6_set_priority(priority);
+    return 0;
+}
+
+static int (*syscalls[])(uint64_t arg[]) = {
+    [SYS_exit]              sys_exit,
+    [SYS_fork]              sys_fork,
+    [SYS_wait]              sys_wait,
+    [SYS_exec]              sys_exec,
+    [SYS_yield]             sys_yield,
+    [SYS_kill]              sys_kill,
+    [SYS_getpid]            sys_getpid,
+    [SYS_putc]              sys_putc,
+    [SYS_pgdir]             sys_pgdir,
+    [SYS_gettime]           sys_gettime,
+    [SYS_lab6_set_priority]  sys_lab6_set_priority,
+};
+
+#define NUM_SYSCALLS        ((sizeof(syscalls)) / (sizeof(syscalls[0])))
 
 // syscall - 系统调用分发入口（参数位于 a1..a5，返回值写回 a0）
 void syscall(void)

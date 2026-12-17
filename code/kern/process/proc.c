@@ -110,6 +110,13 @@ alloc_proc(void)
         proc->cptr = proc->optr = proc->yptr = NULL;
         list_init(&(proc->list_link));
         list_init(&(proc->hash_link));
+        //lab6 function1-1 2412806 update alloc_proc
+        proc->rq = NULL;
+        list_init(&(proc->run_link));
+        proc->time_slice = 0;
+        skew_heap_init(&(proc->lab6_run_pool));
+        proc->lab6_stride = 0;
+        proc->lab6_priority = 1;
     }
     return proc;
 }
@@ -979,6 +986,16 @@ void cpu_idle(void)
             asm volatile("wfi");
         }
     }
+}
+
+// For lab6, set the process's priority (bigger value will get more CPU time)
+void lab6_set_priority(uint32_t priority)
+{
+    cprintf("set priority to %d\n", priority);
+    if (priority == 0)
+        current->lab6_priority = 1;
+    else
+        current->lab6_priority = priority;
 }
 
 
