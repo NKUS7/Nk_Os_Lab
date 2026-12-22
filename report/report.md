@@ -12,7 +12,7 @@
 
 | 成员 | 负责的练习/模块 |
 |------|----------------|
-| 2410796-艾思奇 |  |
+| 2410796-艾思奇 | 功能模块三， Challenge 1 |
 | 2412806-阳雨洁 | 功能模块一、功能模块二 |
 
 ---
@@ -378,9 +378,6 @@ static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 - **时间片处理**：入队时若 `time_slice <= 0` 或超过 `rq->max_time_slice`，重置为 `max_time_slice`；`proc_tick` 中先判断 `time_slice > 0` 再递减，防止无符号/负数下溢；降为 0 时只置 `need_resched = 1`，不直接切换进程。
 - **边界情况**：空队列 `pick_next` 返回 `NULL`；`proc == NULL` 的 tick 直接返回；`proc == idleproc` 时设置 `need_resched = 1`；重复入队、未入队出队、队列归属不一致均通过 `assert` 拦截。
 
-**3. `make grade` 输出结果与 QEMU 调度现象**
-
-[待完成stride调度器后补充]
 
 **4. Round Robin 调度算法优缺点与时间片大小影响**
 
