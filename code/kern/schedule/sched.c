@@ -52,7 +52,7 @@ void sched_init(void)
 {
     list_init(&timer_list);
 
-    sched_class = &default_sched_class;
+    sched_class = &stride_sched_class;
 
     rq = &__rq;
     rq->max_time_slice = MAX_TIME_SLICE;
@@ -84,36 +84,26 @@ void wakeup_proc(struct proc_struct *proc)
     local_intr_restore(intr_flag);
 }
 
-//lab4 请补充你在lab4中的代码
-// schedule - 简单 Round-Robin 调度：从 current 之后开始找第一个可运行进程
+// schedule - 通过当前调度类完成入队、选择下一进程和出队
 void schedule(void)
 {
     bool intr_flag;
-    list_entry_t *list = &proc_list;
-    list_entry_t *start;
-    list_entry_t *le;
     struct proc_struct *next = NULL;
 
     local_intr_save(intr_flag);
     {
         current->need_resched = 0;
 
-        // 从 current 的下一个结点开始轮转；idleproc 本身不参与普通轮转
-        start = (current == idleproc) ? list : &(current->list_link);
-        le = start;
-        do
+        if (current->state == PROC_RUNNABLE)
         {
-            le = list_next(le);
-            if (le != list)
-            {
-                struct proc_struct *proc = le2proc(le, list_link);
-                if (proc != idleproc && proc->state == PROC_RUNNABLE)
-                {
-                    next = proc;
-                    break;
-                }
-            }
-        } while (le != start);
+            sched_class_enqueue(current);
+        }
+
+        next = sched_class_pick_next();
+        if (next != NULL)
+        {
+            sched_class_dequeue(next);
+        }
 
         if (next == NULL)
         {
