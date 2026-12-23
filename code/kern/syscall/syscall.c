@@ -21,6 +21,7 @@ static int sys_putc(uint64_t arg[]);
 static int sys_pgdir(uint64_t arg[]);
 static int sys_gettime(uint64_t arg[]);
 static int sys_lab6_set_priority(uint64_t arg[]);
+static int sys_getprocinfo(uint64_t arg[]);
 
 static int sys_exit(uint64_t arg[])
 {
@@ -102,6 +103,21 @@ static int sys_lab6_set_priority(uint64_t arg[])
     return 0;
 }
 
+static int sys_getprocinfo(uint64_t arg[])
+{
+    uint64_t type = arg[0];
+
+    switch (type)
+    {
+    case PROCINFO_CPU_MS:
+        return (int)(current->cpu_ticks * 10);
+    case PROCINFO_RUNS:
+        return current->runs;
+    default:
+        return -E_INVAL;
+    }
+}
+
 static int (*syscalls[])(uint64_t arg[]) = {
     [SYS_exit]              sys_exit,
     [SYS_fork]              sys_fork,
@@ -114,6 +130,7 @@ static int (*syscalls[])(uint64_t arg[]) = {
     [SYS_pgdir]             sys_pgdir,
     [SYS_gettime]           sys_gettime,
     [SYS_lab6_set_priority]  sys_lab6_set_priority,
+    [SYS_getprocinfo]        sys_getprocinfo,
 };
 
 #define NUM_SYSCALLS        ((sizeof(syscalls)) / (sizeof(syscalls[0])))

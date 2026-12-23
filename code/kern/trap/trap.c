@@ -104,6 +104,7 @@ void interrupt_handler(struct trapframe *tf)
         // 将时钟节拍交给当前调度类处理，由其更新时间片并决定是否重新调度
         if (current != NULL)
         {
+            current->cpu_ticks++;
             sched_class_proc_tick(current);
         }
         if (ticks % TICK_NUM == 0)

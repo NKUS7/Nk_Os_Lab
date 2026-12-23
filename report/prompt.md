@@ -640,3 +640,280 @@ RR 调度器必须保证以下流程能够正常工作：
 11. 执行项目支持的编译和测试，优先执行 `make grade`，确认 RR 调度模块能够通过测试。
 
 **输出要求**：直接修改项目中的 `kern/schedule/default_sched.c` 实际文件，不要仅提供代码片段或修改建议。
+
+### 功能模块三
+
+[PROMPT]
+**任务**：修改文件 `kern/schedule/default_sched_stride.c`，在
+`//lab6 function3 YOUR CODE` 标记处实现完整的 Stride Scheduling
+调度模块，并定义 `stride_sched_class` 将其接入现有调度框架。
+实现完成后，在 `kern/schedule/sched.c` 的 `sched_init()` 中将
+当前调度类切换为 `stride_sched_class`，以便运行和验证 Stride 调度。
+
+**操作要求**：你必须在项目中直接修改实际文件，而不是只输出代码
+片段。保留文件中已有的 `#include` 和其余代码，不要修改
+`struct proc_struct`、`struct run_queue`、`struct sched_class` 的
+定义，也不要改动 RR 或时钟中断的实现。需要的辅助函数应设为
+`static`，只能使用工程已有的类型、宏和函数，不能臆造接口。
+
+**输出要求**：直接写入文件，完成全部 Stride 函数和调度类对象；
+代码应能通过 `make` 编译，并能通过 Stride 调度模块的测试。不要引入
+与 Stride 调度无关的功能。
+
+[RELY]
+运行队列和进程控制块中的相关字段：
+
+struct run_queue {
+    list_entry_t run_list;
+    unsigned int proc_num;
+    int max_time_slice;
+    skew_heap_entry_t *lab6_run_pool;
+};
+
+struct proc_struct 中与 Stride 相关的字段：
+    struct run_queue *rq;
+    list_entry_t run_link;
+    int time_slice;
+    skew_heap_entry_t lab6_run_pool;
+    uint32_t lab6_stride;
+    uint32_t lab6_priority;
+    volatile bool need_resched;
+
+可用宏和接口：
+    MAX_TIME_SLICE = 5
+    BIG_STRIDE 使用 ((uint32_t)0x7fffffff)
+    skew_heap_init(skew_heap_entry_t *a)
+    skew_heap_insert(skew_heap_entry_t *a, skew_heap_entry_t *b,
+                     compare_f comp)
+    skew_heap_remove(skew_heap_entry_t *a, skew_heap_entry_t *b,
+                     compare_f comp)
+    le2proc(ptr, lab6_run_pool)
+    list_init()、assert()
+
+调度框架接口为 `struct sched_class`，其中 `name`、`init`、`enqueue`、
+`dequeue`、`pick_next` 和 `proc_tick` 分别用于命名、初始化运行队列、
+入队、出队、选择下一进程和处理时钟节拍。
+
+[GUARANTEE]
+必须实现或定义以下接口：
+
+```c
+static int proc_stride_comp_f(void *a, void *b);
+static void stride_init(struct run_queue *rq);
+static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *stride_pick_next(struct run_queue *rq);
+static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+
+struct sched_class stride_sched_class;
+```
+
+允许在文件内部增加 `static` 辅助函数、常量和内部变量，但不得改变上述
+函数签名和 `stride_sched_class` 的外部符号。
+
+[SPECIFICATION]
+
+## proc_stride_comp_f
+
+**Pre-Condition**：
+- `a` 和 `b` 都指向某个 `proc_struct` 内部的 `lab6_run_pool` 节点。
+- 两进程的 `lab6_stride` 使用 32 位无符号整数保存。
+
+**Post-Condition**：
+- 按 Stride 的循环大小关系比较两个 stride：若 `a` 的虚拟时间更小
+  返回 -1，相等返回 0，更大返回 1。
+- 必须通过有符号的 32 位差值或等价的符号位判断处理无符号整数回绕，
+  不能直接比较两个 `uint32_t` 的数值。
+
+## stride_init
+
+**Pre-Condition**：
+- `rq` 非空，是通用调度框架传入的运行队列。
+
+**Post-Condition**：
+- `rq->run_list` 初始化为空链表，`rq->lab6_run_pool` 置为 `NULL`。
+- `rq->proc_num` 为 0，`rq->max_time_slice` 为 `MAX_TIME_SLICE`。
+
+## stride_enqueue
+
+**Pre-Condition**：
+- `rq` 和 `proc` 非空，`proc` 当前不属于任何运行队列。
+
+**Post-Condition**：
+- 进程的 `lab6_run_pool` 已被插入 `rq->lab6_run_pool` 所表示的斜堆，
+  `proc->rq == rq`，`rq->proc_num` 增加 1。
+- 若 `time_slice <= 0` 或 `time_slice > rq->max_time_slice`，将其设置
+  为 `rq->max_time_slice`。
+- 优先级为 0 时按最小有效优先级 1 处理；不得发生除零。
+
+**Case 1**：空运行队列。
+- 直接插入节点，斜堆根为该节点，`proc_num` 从 0 变为 1。
+
+**Case 2**：运行队列已有节点。
+- 插入后斜堆仍满足“根节点 stride 最小”的性质，进程状态同步。
+
+## stride_dequeue
+
+**Pre-Condition**：
+- `rq` 和 `proc` 非空，`proc->rq == rq`，且进程确实在运行队列中。
+
+**Post-Condition**：
+- 从 `rq->lab6_run_pool` 中删除该进程的斜堆节点，堆结构保持合法。
+- 清理进程的 `lab6_run_pool` 指针，`proc->rq = NULL`，
+  `rq->proc_num` 减少 1。
+- 重复入队、非法出队或队列归属不一致应通过 `assert` 拦截。
+
+## stride_pick_next
+
+**Pre-Condition**：
+- `rq` 非空。
+
+**Post-Condition**：
+- 运行队列为空时返回 `NULL`。
+- 队列非空时返回斜堆根节点对应的最小 stride 进程。
+- 若进程优先级为 0，按 1 计算有效优先级；选中后将
+  `lab6_stride` 增加 `BIG_STRIDE / priority`。
+- 本函数只更新被选中进程的 stride，不负责链表出队；调用者在之后通过
+  `stride_dequeue()` 将其移出运行队列。
+
+## stride_proc_tick
+
+**Pre-Condition**：
+- `rq` 非空，`proc` 是当前运行进程或为 `NULL`。
+
+**Post-Condition**：
+- `proc == NULL` 时直接返回。
+- `proc->time_slice > 0` 时递减 1；当时间片小于等于 0 时设置
+  `proc->need_resched = 1`。
+- 不直接调用 `schedule()`，不在中断处理路径中执行上下文切换。
+
+**Requirements**：
+- 使用斜堆维护运行队列时，入队、出队和选择操作的摊还复杂度应满足
+  优先队列要求；不能退化为每次 `pick_next()` 都线性扫描所有进程。
+- 必须保持 `lab6_run_pool`、`proc->rq`、`rq->proc_num` 和进程所属
+  队列的状态一致，不能因为节点残留导致重复入队或非法出队。
+
+### challeng1
+
+[PROMPT]
+**任务**：在 ucore 调度器框架中新增非抢占式 FIFO 调度算法，并设计
+一个可在 FIFO 和 Stride 之间复用的定量测试程序，用于比较响应时间、
+周转时间、等待时间、调度次数、吞吐量和 CPU 份额等指标。
+
+**操作要求**：你必须在项目中直接修改实际文件。实现文件
+`kern/schedule/default_sched_fifo.c` 中的 FIFO 调度类；在
+`kern/schedule/default_sched.h` 中声明 `fifo_sched_class`；调度类
+切换仍通过 `kern/schedule/sched.c` 的 `sched_init()` 中修改一行
+`sched_class` 完成，不要修改 Makefile。测试程序放在
+`user/sched_bench.c`，不要删除或改写已有测试程序。为准确测量 CPU
+时间，可以增加最小的运行统计字段和只读系统调用。
+
+**输出要求**：直接写入文件并使工程可编译。FIFO 实现必须符合
+`struct sched_class` 的五个接口；测试程序必须在 FIFO 和 Stride 下
+都能运行，自动打印可解析的定量指标，并保证结束时所有子进程被回收。
+不要引入与 FIFO 调度和定量测试无关的功能。
+
+[RELY]
+调度框架与运行队列：
+    struct sched_class 中的 init/enqueue/dequeue/pick_next/proc_tick
+    struct run_queue 中的 run_list、proc_num、max_time_slice
+    struct proc_struct 中的 rq、run_link、time_slice、runs、
+    need_resched、lab6_priority
+
+已有接口：
+    list_init()、list_add_before()、list_del_init()、list_next()
+    le2proc()、assert()
+    fork()、waitpid()、yield()、exit()、gettime_msec()
+    schedule()、proc_run()、sched_class_enqueue()、
+    sched_class_pick_next()、sched_class_dequeue()
+
+时钟和系统调用：
+    ticks 为全局时钟 tick；gettime_msec() 返回 ticks * 10
+    可在 proc_struct 中保存每进程 cpu_ticks，并在时钟中断中累加
+
+[GUARANTEE]
+必须实现的 FIFO 接口：
+
+```c
+static void FIFO_init(struct run_queue *rq);
+static void FIFO_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void FIFO_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *FIFO_pick_next(struct run_queue *rq);
+static void FIFO_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class fifo_sched_class;
+```
+
+测试程序 `user/sched_bench.c` 必须包含：
+- 4 个优先级分别为 1、2、3、4 的子进程；
+- 固定工作量的批处理响应阶段；
+- 固定时间窗内通过 `yield()` 竞争 CPU 的共享阶段；
+- 每个工作进程的响应、周转、等待、CPU 时间和调度次数输出；
+- 整个批次的 makespan、吞吐量以及高/低优先级份额输出。
+
+[SPECIFICATION]
+
+## FIFO_init
+
+**Pre-Condition**：
+- `rq` 非空；运行队列尚未使用。
+
+**Post-Condition**：
+- `rq->run_list` 为空链表，`rq->proc_num == 0`，
+  `rq->max_time_slice == MAX_TIME_SLICE`，未使用的
+  `rq->lab6_run_pool` 为 `NULL`。
+
+## FIFO_enqueue
+
+**Pre-Condition**：
+- `rq`、`proc` 非空，进程尚未加入运行队列。
+
+**Post-Condition**：
+- 进程节点被追加到 `rq->run_list` 尾部，`proc->rq = rq`，
+  `rq->proc_num` 增加 1。
+- 重复入队或节点状态异常必须由断言发现。
+
+## FIFO_dequeue
+
+**Pre-Condition**：
+- `proc` 属于 `rq`，节点位于运行队列链表中。
+
+**Post-Condition**：
+- 使用 `list_del_init()` 移除节点，`proc->rq = NULL`，
+  `rq->proc_num` 减少 1。
+
+## FIFO_pick_next
+
+**Pre-Condition**：
+- `rq` 非空。
+
+**Post-Condition**：
+- 队列为空返回 `NULL`；否则返回 `run_list` 中第一个节点对应的进程。
+- 选择过程不修改队列顺序。
+
+## FIFO_proc_tick
+
+**Pre-Condition**：
+- `rq` 非空，`proc` 是当前进程或为 `NULL`。
+
+**Post-Condition**：
+- 非抢占式 FIFO 不因普通时钟 tick 设置 `need_resched`；进程仍通过
+  退出、阻塞或主动 `yield()` 触发重新调度。
+
+## sched_bench
+
+**Pre-Condition**：
+- 内核已经完成进程、时钟和调度器初始化。
+
+**Post-Condition**：
+- 批处理阶段：4 个相同工作量子进程完成后，输出各进程的
+  `response_ms`、`turnaround_ms`、`cpu_ms`、`waiting_ms`、`runs`
+  以及批次 makespan、平均响应、平均周转和吞吐量。
+- 共享阶段：4 个子进程在固定时间窗内运行并主动 `yield()`，输出每个
+  进程的 `chunks`、`cpu_ms`、`runs` 以及高/低优先级比例。
+- 测试程序结束时所有子进程已被父进程回收，不留下僵尸进程。
+
+**Requirements**：
+- FIFO 的队列操作应为 O(1)，不得使用斜堆或引入不必要的调度策略。
+- 测试指标必须是可由程序自动计算的数值，不能只输出主观描述。
+- 调度类切换不要通过修改 Makefile 实现，保持通过 `sched_init()` 中
+  的一行 `sched_class` 赋值切换。

@@ -1,4 +1,5 @@
 #include <defs.h>
+#include <unistd.h>
 #include <syscall.h>
 #include <stdio.h>
 #include <ulib.h>
@@ -55,4 +56,16 @@ void
 lab6_setpriority(uint32_t priority)
 {
     sys_lab6_set_priority(priority);
+}
+
+unsigned int
+get_cpu_time_msec(void)
+{
+    return (unsigned int)sys_getprocinfo(PROCINFO_CPU_MS);
+}
+
+int
+get_schedule_count(void)
+{
+    return sys_getprocinfo(PROCINFO_RUNS);
 }

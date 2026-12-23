@@ -86,3 +86,9 @@ sys_lab6_set_priority(uint64_t priority)
 {
     syscall(SYS_lab6_set_priority, priority);
 }
+
+int
+sys_getprocinfo(uint64_t type)
+{
+    return syscall(SYS_getprocinfo, type);
+}

@@ -33,6 +33,8 @@ int getpid(void);
 void print_pgdir(void);
 unsigned int gettime_msec(void);
 void lab6_setpriority(uint32_t priority);
+unsigned int get_cpu_time_msec(void);
+int get_schedule_count(void);
 
 #endif /* !__USER_LIBS_ULIB_H__ */
 
