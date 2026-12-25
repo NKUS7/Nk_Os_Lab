@@ -353,8 +353,34 @@ static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 
 #### 实现结果
 
-- `kern/schedule/default_sched.c` 编译通过，定义 `default_sched_class` 后调度框架能够解析默认调度类符号。
-- 当前工程 `make` 可编译生成内核镜像；注入测试需等到 Stride 调度类也定义后才能完整链接。
+- `kern/schedule/default_sched.c` 编译通过并定义了 `default_sched_class`，调度框架能够正确解析 RR 调度类符号。
+- 在容器环境中使用 QEMU 4.1.1，并将 `sched_init()` 中的 `sched_class` 切换为 `default_sched_class` 后，执行 `make grade` 的结果为：
+
+```text
+lab6 injection complete
+priority:                (3.4s)
+  -check result:                               -RR Scheduler:                             OK
+  -Stride Scheduler:                         OK
+OK
+  -check output:                             OK
+Total Score: 60/60
+```
+
+- 在 QEMU 中运行 `priority` 测试程序（`make build-priority && make qemu`）观察到以下现象：
+  - 启动输出 `sched class: RR_scheduler`，说明当前使用的是 RR 调度类；
+  - 5 个子进程（pid 3～7）在约 2 秒的运行时间内交替获得 CPU，各子进程累计执行次数相近：
+
+```text
+child pid 3, acc 784000, time 2010
+child pid 4, acc 780000, time 2010
+child pid 5, acc 768000, time 2010
+child pid 6, acc 756000, time 2010
+child pid 7, acc 772000, time 2010
+```
+
+  - 最终输出 `sched result: 1 1 1 1 1`，说明 RR 调度不依据 `lab6_priority` 区分优先级，而是通过时钟中断和固定时间片让各可运行进程公平轮转；
+  - 运行过程中出现周期性的 `100 ticks` 输出，说明时钟中断持续触发，`RR_proc_tick()` 能够不断更新时间片并在耗尽时触发重新调度；
+  - 测试结束输出 `all user-mode processes have quit.`、`init check memory pass.`，进程回收链路正常。
 
 #### 模块二问题回答
 
